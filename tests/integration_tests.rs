@@ -285,6 +285,8 @@ fn test_all_config_combinations_parse_cleanly_in_powershell() {
                     disable_telemetry: true,
                     disable_gamedvr: true,
                     high_performance_power: true,
+                    disable_lock_screen: true,
+                    living_room_console_tweaks: true,
                     bypass_tpm_checks: false,
                     emergency_fallback,
                 };
@@ -294,6 +296,11 @@ fn test_all_config_combinations_parse_cleanly_in_powershell() {
                 assert!(script.contains("setup.log"));
                 assert!(script.contains("Microsoft.VCRedist.2015+.x64"));
                 assert!(script.contains("Microsoft.VCRedist.2015+.x86"));
+                assert!(script.contains("NoLockScreen"));
+                assert!(script.contains("AutoGameModeEnabled"));
+                assert!(script.contains("HwSchMode"));
+                assert!(script.contains("NoAutoRebootWithLoggedOnUsers"));
+                assert!(script.contains("48e6b7a6-50f5-4782-a5d4-53bb8f07e226"));
 
                 match launcher {
                     ConsoleLauncher::Playnite => {
@@ -350,10 +357,14 @@ fn test_all_tweaks_disabled_parses_cleanly() {
         disable_telemetry: false,
         disable_gamedvr: false,
         high_performance_power: false,
+        disable_lock_screen: false,
+        living_room_console_tweaks: false,
         emergency_fallback: false,
         ..Default::default()
     };
     let script = generate_console_setup_ps1(&cfg).expect("generate minimal PS1");
+    assert!(!script.contains("NoLockScreen"));
+    assert!(!script.contains("HwSchMode"));
     assert_powershell_syntax_valid(&script);
 }
 
@@ -678,6 +689,8 @@ fn test_preset_save_load_and_password_redaction() {
         disable_telemetry: true,
         disable_gamedvr: false,
         high_performance_power: true,
+        disable_lock_screen: true,
+        living_room_console_tweaks: false,
         bypass_tpm_checks: true,
         emergency_fallback: true,
     };

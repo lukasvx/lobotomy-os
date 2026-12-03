@@ -42,6 +42,7 @@ const COLOR_SUCCESS: Color32 = Color32::from_rgb(63, 185, 80); // #3FB950
 const COLOR_WARN: Color32 = Color32::from_rgb(210, 153, 34); // #D29922
 const COLOR_ERROR: Color32 = Color32::from_rgb(248, 81, 73); // #F85149
 const COLOR_DANGER_BTN: Color32 = Color32::from_rgb(194, 52, 48);
+const OFFICIAL_WIN11_ISO_URL: &str = "https://www.microsoft.com/software-download/windows11";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -931,11 +932,37 @@ impl LobotomyApp {
 
             match self.output_mode {
                 OutputMode::FlashIsoToUsb => {
-                    label_with_info(
-                        ui,
-                        "Official Windows 11 ISO",
-                        "Select an official Windows 11 .iso downloaded from Microsoft. LobotomyOS never modifies the ISO file itself.",
-                    );
+                    ui.horizontal(|ui| {
+                        label_with_info(
+                            ui,
+                            "Official Windows 11 ISO",
+                            "Select an official Windows 11 .iso downloaded from Microsoft. LobotomyOS never modifies the ISO file itself.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Get official Windows 11 ISO (Microsoft) ->")
+                                            .size(11.0)
+                                            .color(ACCENT),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Opens Microsoft's official Windows 11 download page in your browser. Scroll to 'Download Windows 11 Disk Image (ISO) for x64 devices'.",
+                                )
+                                .clicked()
+                            {
+                                ui.ctx()
+                                    .open_url(egui::OpenUrl::new_tab(OFFICIAL_WIN11_ISO_URL));
+                                self.log(
+                                    LogLevel::Info,
+                                    "Opened Microsoft's official Windows 11 ISO download page.",
+                                );
+                            }
+                        });
+                    });
                     ui.add_space(2.0);
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
@@ -1089,11 +1116,37 @@ impl LobotomyApp {
                     }
                 }
                 OutputMode::VirtualBoxKitIso => {
-                    label_with_info(
-                        ui,
-                        "Output kit.iso Path",
-                        "Where to save the small VirtualBox kit.iso image containing autounattend.xml and console-setup.ps1.",
-                    );
+                    ui.horizontal(|ui| {
+                        label_with_info(
+                            ui,
+                            "Output kit.iso Path",
+                            "Where to save the small VirtualBox kit.iso image containing autounattend.xml and console-setup.ps1.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Get official Windows 11 ISO (Microsoft) ->")
+                                            .size(11.0)
+                                            .color(ACCENT),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Opens Microsoft's official Windows 11 download page in your browser. Scroll to 'Download Windows 11 Disk Image (ISO) for x64 devices'.",
+                                )
+                                .clicked()
+                            {
+                                ui.ctx()
+                                    .open_url(egui::OpenUrl::new_tab(OFFICIAL_WIN11_ISO_URL));
+                                self.log(
+                                    LogLevel::Info,
+                                    "Opened Microsoft's official Windows 11 ISO download page.",
+                                );
+                            }
+                        });
+                    });
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         let avail = (ui.available_width() - 84.0).max(100.0);
@@ -1301,6 +1354,22 @@ impl LobotomyApp {
                             &mut self.config.high_performance_power,
                             "Set Power Plan to High Performance (Recommended)",
                             "Activates Windows High Performance power mode and disables AC sleep and hibernate timeouts.",
+                            true,
+                        );
+                        cols[1].add_space(4.0);
+                        checkbox_with_info(
+                            &mut cols[1],
+                            &mut self.config.disable_lock_screen,
+                            "Disable Lock Screen & wake sign-in prompt (Recommended)",
+                            "Skips the Windows lock screen and wake-from-sleep password prompt so waking your console returns straight to your games.",
+                            true,
+                        );
+                        cols[1].add_space(4.0);
+                        checkbox_with_info(
+                            &mut cols[1],
+                            &mut self.config.living_room_console_tweaks,
+                            "Living-room console tweaks (Game Mode, HAGS, USB & Sticky Keys) (Recommended)",
+                            "Enables Windows Game Mode & Hardware-Accelerated GPU Scheduling (HAGS), disables USB Selective Suspend (prevents wireless controller disconnects), turns off Sticky/Filter Keys popups, and prevents surprise Windows Update auto-reboots while signed in.",
                             true,
                         );
                         cols[1].add_space(4.0);

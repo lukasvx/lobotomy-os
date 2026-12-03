@@ -114,6 +114,8 @@ pub struct LobotomyConfig {
     pub disable_telemetry: bool,
     pub disable_gamedvr: bool,
     pub high_performance_power: bool,
+    pub disable_lock_screen: bool,
+    pub living_room_console_tweaks: bool,
     pub bypass_tpm_checks: bool,
     pub emergency_fallback: bool,
 }
@@ -132,6 +134,8 @@ impl Default for LobotomyConfig {
             disable_telemetry: true,
             disable_gamedvr: true,
             high_performance_power: true,
+            disable_lock_screen: true,
+            living_room_console_tweaks: true,
             bypass_tpm_checks: false,
             emergency_fallback: true,
         }

@@ -1377,6 +1377,7 @@ version = "2.0.0"
 dependencies = [
  "chrono",
  "eframe",
+ "png",
  "quick-xml 0.37.5",
  "rfd",
  "serde",

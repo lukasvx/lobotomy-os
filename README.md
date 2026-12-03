@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="LobotomyOS Icon" width="112" />
+</p>
+
 # LobotomyOS
 
 **LobotomyOS** is a legal, open-source Windows 11 deployment kit builder written in **Rust** (`eframe`/`egui`). It compiles into a single standalone `.exe` and generates an official Windows Setup `autounattend.xml` answer file, a first-boot `console-setup.ps1` PowerShell script, and optionally a ready-to-mount VirtualBox `kit.iso` that transform a clean, official Windows 11 installation into a dedicated gaming console.
@@ -21,6 +25,7 @@
   - Disables Windows Telemetry (`DiagTrack`), Advertising ID, and Start Menu suggestions/ads.
   - Disables GameDVR and background apps.
   - Configures the **High Performance** power plan and disables AC sleep timeouts.
+  - **Living-Room Console Tweaks:** Disables the Lock Screen & wake sign-in prompt, enables Windows Game Mode & Hardware-Accelerated GPU Scheduling (HAGS), disables USB Selective Suspend (prevents wireless controller disconnects), turns off Sticky/Filter Keys popups, and prevents surprise Windows Update auto-reboots while signed in (keeping Windows Update intact).
   - Optional Windows 11 `LabConfig` TPM / RAM / SecureBoot / Storage / CPU bypasses for legacy hardware or test VMs.
 - **Automated Gaming Setup via `winget`:** Silently installs Visual C++ 2015–2022 Redistributables (`x64` & `x86`) and supported console launchers (`Playnite.Playnite`, `Valve.Steam`, or `Libretro.RetroArch`).
 - **Emergency Desktop Fallback (`Ctrl+Alt+Shift+E`):** Registers a lightweight, zero-polling Win32 `RegisterHotKey` listener as an `AtLogOn` Scheduled Task that launches `explorer.exe` on demand if the console shell crashes or desktop access is needed.
@@ -33,6 +38,11 @@
 ```text
 lobotomy-os/
 ├── Cargo.toml                  # Crate manifest & release profile
+├── build.rs                    # Embeds Windows .exe icon (GNU windres & MSVC rc.exe)
+├── assets/
+│   ├── icon.png                # 256x256 rounded transparent app icon (runtime window/taskbar)
+│   ├── icon.ico                # Multi-resolution Windows .exe icon (16px–256px)
+│   └── lobotomy-os.rc          # Windows resource script for icon embedding
 ├── src/
 │   ├── lib.rs                  # Core library exports
 │   ├── main.rs                 # Desktop GUI entry point

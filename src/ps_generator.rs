@@ -362,6 +362,64 @@ try {
 "#
 }
 
+fn render_lock_screen_section() -> &'static str {
+    r#"
+# ---------------------------------------------------------------------------
+# Phase: Disable Lock Screen & Wake Sign-In Prompt
+# ---------------------------------------------------------------------------
+Write-Log 'Phase: Disabling Lock Screen and wake-from-sleep sign-in prompt...'
+
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Name 'NoLockScreen' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Control Panel\Desktop' -Name 'DelayLockInterval' -Value 0 -Type 'DWord'
+
+try {
+    & powercfg.exe /SETACVALUEINDEX SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 2>$null
+    & powercfg.exe /SETDCVALUEINDEX SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 2>$null
+    & powercfg.exe /SETACTIVE SCHEME_CURRENT 2>$null
+    Write-Log 'Disabled password prompt on wake from sleep.' 'SUCCESS'
+} catch {
+    Write-Log "Could not update wake sign-in power setting: $($_.Exception.Message)" 'WARN'
+}
+"#
+}
+
+fn render_living_room_tweaks_section() -> &'static str {
+    r#"
+# ---------------------------------------------------------------------------
+# Phase: Living-Room Console Tweaks (Game Mode, HAGS, USB, Sticky Keys, Updates)
+# ---------------------------------------------------------------------------
+Write-Log 'Phase: Applying living-room console tweaks...'
+
+# Enable Windows Game Mode & Hardware-Accelerated GPU Scheduling (HAGS)
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AllowAutoGameMode' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name 'HwSchMode' -Value 2 -Type 'DWord'
+
+# Disable Sticky Keys, Filter Keys, and Toggle Keys hotkey popups
+Set-RegistryValueSafe -Path 'HKCU:\Control Panel\Accessibility\StickyKeys' -Name 'Flags' -Value '506' -Type 'String'
+Set-RegistryValueSafe -Path 'HKCU:\Control Panel\Accessibility\Keyboard Response' -Name 'Flags' -Value '122' -Type 'String'
+Set-RegistryValueSafe -Path 'HKCU:\Control Panel\Accessibility\ToggleKeys' -Name 'Flags' -Value '58' -Type 'String'
+
+# Prevent surprise Windows Update auto-reboots while signed in (keeps Windows Update core intact)
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name 'NoAutoRebootWithLoggedOnUsers' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name 'RestartNotificationsAllowed2' -Value 0 -Type 'DWord'
+
+# Disable USB Selective Suspend to prevent wireless controller / Bluetooth dongle disconnects
+try {
+    $usbSubgroup = '2a737441-1930-4402-8d77-b2bebba308a3'
+    $usbSuspendSetting = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+    & powercfg.exe /SETACVALUEINDEX SCHEME_CURRENT $usbSubgroup $usbSuspendSetting 0 2>$null
+    & powercfg.exe /SETDCVALUEINDEX SCHEME_CURRENT $usbSubgroup $usbSuspendSetting 0 2>$null
+    & powercfg.exe /SETACTIVE SCHEME_CURRENT 2>$null
+    Write-Log 'Disabled USB Selective Suspend for wireless controllers and dongles.' 'SUCCESS'
+} catch {
+    Write-Log "Could not disable USB Selective Suspend: $($_.Exception.Message)" 'WARN'
+}
+
+Write-Log 'Living-room console tweaks phase complete.' 'SUCCESS'
+"#
+}
+
 fn render_winget_section(config: &LobotomyConfig) -> String {
     let mut packages: Vec<(&str, &str)> = GAMING_RUNTIME_PACKAGES.to_vec();
     if let Some(launcher_pkg) = config.launcher.winget_package() {
@@ -771,6 +829,24 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
     } else {
         sections.push(
             "\nWrite-Log 'Skipping High Performance power plan (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
+
+    if config.disable_lock_screen {
+        sections.push(render_lock_screen_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping Lock Screen tweaks (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
+
+    if config.living_room_console_tweaks {
+        sections.push(render_living_room_tweaks_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping living-room console tweaks (disabled in kit configuration).' 'INFO'\n"
                 .to_string(),
         );
     }

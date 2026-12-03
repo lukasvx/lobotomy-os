@@ -29,6 +29,7 @@ This file provides shared context, architectural invariants, and coordination ru
 | `src/iso_builder.rs` | Pure-Rust ISO 9660 + Joliet `kit.iso` builder | Zero external dependencies. Builds spec-compliant ECMA-119 PVD + Joliet UCS-2 Level 3 SVD (`%/E`) with root `autounattend.xml` and `console-setup.ps1` sharing identical file extents (with matching BOM/CRLF encodings). |
 | `src/preset.rs` | JSON preset save/load | Schema-versioned JSON (`PRESET_SCHEMA_VERSION = 1`). `save_preset(..., include_password: false)` strips passwords by default to prevent accidental credential leaks. |
 | `src/ui.rs` & `src/main.rs` | Dark-mode `eframe`/`egui` GUI | UI only — keep generation, validation, ISO building, USB flashing, preset serialization, and disk I/O in `src/lib.rs` modules. Collapses advanced options by default, provides hoverable `i` tooltips and `(Recommended)` labels on selectable options, requires explicit erase confirmation before flashing a USB stick, and disables/unchecks Shell Replacement when `Standard Desktop` is selected. Release builds set `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`. |
+| `build.rs` & `assets/` | App icon & Windows `.exe` embedding | `assets/icon.png` (256×256 RGBA) is loaded at runtime by `src/main.rs` via `ViewportBuilder::with_icon`. `build.rs` compiles `assets/lobotomy-os.rc` + `assets/icon.ico` (16–256px) into `lobotomy-os.exe` using `windres` (GNU) or `rc.exe` (MSVC). |
 | `tests/integration_tests.rs` | Automated verification suite | Tests validation (usernames, passwords, custom `.exe` paths/args), XML round-trip & escaping, drive checks, file encodings, binary ISO 9660 + Joliet parsing, preset redaction, and (on Windows) real PowerShell 5.1 AST parsing across all 24 launcher/shell/fallback combinations + C# `Add-Type` compilation of the emergency fallback listener. |
 
 ---
@@ -98,4 +99,4 @@ Confirm:
 - **Headless CLI subcommands (`clap`):** Allow running `lobotomy-os generate --preset my.json --iso kit.iso` from scripts/CI while launching the GUI when invoked with no arguments.
 - **Live Preview Drawer in GUI:** Let users inspect the generated `autounattend.xml` and `console-setup.ps1` directly inside the app before writing to USB / `kit.iso`.
 - **Optional Post-Install Extras:** Configurable optional `winget` gaming utility checkboxes (e.g., Discord, Moonlight, Sunshine, Heroic Games Launcher) with strict allowlist validation.
-- **Windows Application Icon & Manifest:** Embed a custom `.ico` and Windows DPI-awareness manifest into `lobotomy-os.exe` via `build.rs`.
+- **Fullscreen First-Boot Splash & Controller Recovery Menu:** Display a dark-mode progress screen during `console-setup.ps1` and add an optional XInput gamepad chord alongside `Ctrl+Alt+Shift+E`.
