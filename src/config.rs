@@ -57,6 +57,200 @@ impl fmt::Display for ConsoleLauncher {
     }
 }
 
+/// Supported Windows 11 installation ISO display languages (`UILanguage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsLanguage {
+    #[default]
+    EnUs,
+    DeDe,
+    EnGb,
+    FrFr,
+    EsEs,
+    ItIt,
+    PtBr,
+    NlNl,
+    PlPl,
+    SvSe,
+    JaJp,
+    KoKr,
+    ZhCn,
+}
+
+impl WindowsLanguage {
+    pub const ALL: &'static [WindowsLanguage] = &[
+        WindowsLanguage::EnUs,
+        WindowsLanguage::DeDe,
+        WindowsLanguage::EnGb,
+        WindowsLanguage::FrFr,
+        WindowsLanguage::EsEs,
+        WindowsLanguage::ItIt,
+        WindowsLanguage::PtBr,
+        WindowsLanguage::NlNl,
+        WindowsLanguage::PlPl,
+        WindowsLanguage::SvSe,
+        WindowsLanguage::JaJp,
+        WindowsLanguage::KoKr,
+        WindowsLanguage::ZhCn,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            WindowsLanguage::EnUs => "English (United States) — en-US",
+            WindowsLanguage::DeDe => "German (Germany) — de-DE",
+            WindowsLanguage::EnGb => "English (United Kingdom) — en-GB",
+            WindowsLanguage::FrFr => "French (France) — fr-FR",
+            WindowsLanguage::EsEs => "Spanish (Spain) — es-ES",
+            WindowsLanguage::ItIt => "Italian (Italy) — it-IT",
+            WindowsLanguage::PtBr => "Portuguese (Brazil) — pt-BR",
+            WindowsLanguage::NlNl => "Dutch (Netherlands) — nl-NL",
+            WindowsLanguage::PlPl => "Polish (Poland) — pl-PL",
+            WindowsLanguage::SvSe => "Swedish (Sweden) — sv-SE",
+            WindowsLanguage::JaJp => "Japanese (Japan) — ja-JP",
+            WindowsLanguage::KoKr => "Korean (Korea) — ko-KR",
+            WindowsLanguage::ZhCn => "Chinese (Simplified) — zh-CN",
+        }
+    }
+
+    pub const fn bcp47(self) -> &'static str {
+        match self {
+            WindowsLanguage::EnUs => "en-US",
+            WindowsLanguage::DeDe => "de-DE",
+            WindowsLanguage::EnGb => "en-GB",
+            WindowsLanguage::FrFr => "fr-FR",
+            WindowsLanguage::EsEs => "es-ES",
+            WindowsLanguage::ItIt => "it-IT",
+            WindowsLanguage::PtBr => "pt-BR",
+            WindowsLanguage::NlNl => "nl-NL",
+            WindowsLanguage::PlPl => "pl-PL",
+            WindowsLanguage::SvSe => "sv-SE",
+            WindowsLanguage::JaJp => "ja-JP",
+            WindowsLanguage::KoKr => "ko-KR",
+            WindowsLanguage::ZhCn => "zh-CN",
+        }
+    }
+
+    pub const fn default_input_locale(self) -> &'static str {
+        match self {
+            WindowsLanguage::EnUs => "0409:00000409",
+            WindowsLanguage::DeDe => "0407:00000407",
+            WindowsLanguage::EnGb => "0809:00000809",
+            WindowsLanguage::FrFr => "040c:0000040c",
+            WindowsLanguage::EsEs => "0c0a:0000040a",
+            WindowsLanguage::ItIt => "0410:00000410",
+            WindowsLanguage::PtBr => "0416:00000416",
+            WindowsLanguage::NlNl => "0413:00020409",
+            WindowsLanguage::PlPl => "0415:00000415",
+            WindowsLanguage::SvSe => "041d:0000041d",
+            WindowsLanguage::JaJp => "0411:00000411",
+            WindowsLanguage::KoKr => "0412:00000412",
+            WindowsLanguage::ZhCn => "0804:00000804",
+        }
+    }
+}
+
+/// Supported region & keyboard layouts (can differ from the Windows ISO display language).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardLayout {
+    #[default]
+    MatchLanguage,
+    UsQwerty,
+    GermanQwertz,
+    SwissGerman,
+    AustrianGerman,
+    UkQwerty,
+    FrenchAzerty,
+    Spanish,
+    Italian,
+    PortugueseBr,
+    DutchUsIntl,
+    Polish,
+    Swedish,
+    Japanese,
+    Korean,
+}
+
+impl KeyboardLayout {
+    pub const ALL: &'static [KeyboardLayout] = &[
+        KeyboardLayout::MatchLanguage,
+        KeyboardLayout::UsQwerty,
+        KeyboardLayout::GermanQwertz,
+        KeyboardLayout::SwissGerman,
+        KeyboardLayout::AustrianGerman,
+        KeyboardLayout::UkQwerty,
+        KeyboardLayout::FrenchAzerty,
+        KeyboardLayout::Spanish,
+        KeyboardLayout::Italian,
+        KeyboardLayout::PortugueseBr,
+        KeyboardLayout::DutchUsIntl,
+        KeyboardLayout::Polish,
+        KeyboardLayout::Swedish,
+        KeyboardLayout::Japanese,
+        KeyboardLayout::Korean,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            KeyboardLayout::MatchLanguage => "Match Windows Language (Recommended)",
+            KeyboardLayout::UsQwerty => "United States (QWERTY)",
+            KeyboardLayout::GermanQwertz => "Germany (QWERTZ)",
+            KeyboardLayout::SwissGerman => "Switzerland — German (QWERTZ)",
+            KeyboardLayout::AustrianGerman => "Austria — German (QWERTZ)",
+            KeyboardLayout::UkQwerty => "United Kingdom (QWERTY)",
+            KeyboardLayout::FrenchAzerty => "France (AZERTY)",
+            KeyboardLayout::Spanish => "Spain (QWERTY)",
+            KeyboardLayout::Italian => "Italy (QWERTY)",
+            KeyboardLayout::PortugueseBr => "Brazil (ABNT2)",
+            KeyboardLayout::DutchUsIntl => "Netherlands (US International)",
+            KeyboardLayout::Polish => "Poland (Programmers)",
+            KeyboardLayout::Swedish => "Sweden (QWERTY)",
+            KeyboardLayout::Japanese => "Japan",
+            KeyboardLayout::Korean => "Korea",
+        }
+    }
+
+    pub const fn input_locale(self, fallback_lang: WindowsLanguage) -> &'static str {
+        match self {
+            KeyboardLayout::MatchLanguage => fallback_lang.default_input_locale(),
+            KeyboardLayout::UsQwerty => "0409:00000409",
+            KeyboardLayout::GermanQwertz => "0407:00000407",
+            KeyboardLayout::SwissGerman => "0807:00000807",
+            KeyboardLayout::AustrianGerman => "0c07:00000407",
+            KeyboardLayout::UkQwerty => "0809:00000809",
+            KeyboardLayout::FrenchAzerty => "040c:0000040c",
+            KeyboardLayout::Spanish => "0c0a:0000040a",
+            KeyboardLayout::Italian => "0410:00000410",
+            KeyboardLayout::PortugueseBr => "0416:00000416",
+            KeyboardLayout::DutchUsIntl => "0413:00020409",
+            KeyboardLayout::Polish => "0415:00000415",
+            KeyboardLayout::Swedish => "041d:0000041d",
+            KeyboardLayout::Japanese => "0411:00000411",
+            KeyboardLayout::Korean => "0412:00000412",
+        }
+    }
+
+    pub const fn region_locale(self, fallback_lang: WindowsLanguage) -> &'static str {
+        match self {
+            KeyboardLayout::MatchLanguage => fallback_lang.bcp47(),
+            KeyboardLayout::UsQwerty => "en-US",
+            KeyboardLayout::GermanQwertz => "de-DE",
+            KeyboardLayout::SwissGerman => "de-CH",
+            KeyboardLayout::AustrianGerman => "de-AT",
+            KeyboardLayout::UkQwerty => "en-GB",
+            KeyboardLayout::FrenchAzerty => "fr-FR",
+            KeyboardLayout::Spanish => "es-ES",
+            KeyboardLayout::Italian => "it-IT",
+            KeyboardLayout::PortugueseBr => "pt-BR",
+            KeyboardLayout::DutchUsIntl => "nl-NL",
+            KeyboardLayout::Polish => "pl-PL",
+            KeyboardLayout::Swedish => "sv-SE",
+            KeyboardLayout::Japanese => "ja-JP",
+            KeyboardLayout::Korean => "ko-KR",
+        }
+    }
+}
+
 /// Windows disallows these characters in local usernames.
 const ILLEGAL_USERNAME_CHARS: &[char] = &[
     '\\', '/', '"', '[', ']', ':', '|', '<', '>', '+', '=', ';', ',', '?', '*', '@',
@@ -106,6 +300,8 @@ pub struct LobotomyConfig {
     pub username: String,
     pub password: String,
     pub auto_login: bool,
+    pub windows_language: WindowsLanguage,
+    pub keyboard_layout: KeyboardLayout,
     pub launcher: ConsoleLauncher,
     pub custom_launcher_path: String,
     pub custom_launcher_args: String,
@@ -126,6 +322,8 @@ impl Default for LobotomyConfig {
             username: "Console".to_string(),
             password: String::new(),
             auto_login: true,
+            windows_language: WindowsLanguage::EnUs,
+            keyboard_layout: KeyboardLayout::MatchLanguage,
             launcher: ConsoleLauncher::Playnite,
             custom_launcher_path: String::new(),
             custom_launcher_args: String::new(),
@@ -146,6 +344,21 @@ impl LobotomyConfig {
     /// Return `true` only when Winlogon shell replacement applies to a non-desktop launcher.
     pub fn effective_shell_replacement(&self) -> bool {
         self.shell_replacement && self.launcher != ConsoleLauncher::Desktop
+    }
+
+    /// Resolved Windows display language (must match the official Windows 11 ISO language).
+    pub fn effective_ui_language(&self) -> &'static str {
+        self.windows_language.bcp47()
+    }
+
+    /// Resolved regional format & system locale (`UserLocale` / `SystemLocale`).
+    pub fn effective_region_locale(&self) -> &'static str {
+        self.keyboard_layout.region_locale(self.windows_language)
+    }
+
+    /// Resolved Windows `InputLocale` (LCID:KLID) for keyboard layout.
+    pub fn effective_input_locale(&self) -> &'static str {
+        self.keyboard_layout.input_locale(self.windows_language)
     }
 }
 

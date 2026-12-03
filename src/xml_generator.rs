@@ -74,9 +74,9 @@ type XmlWriter = Writer<Cursor<Vec<u8>>>;
 
 fn write_text_element(w: &mut XmlWriter, tag: &str, text: &str) -> Result<(), std::io::Error> {
     w.write_event(Event::Start(BytesStart::new(tag)))?;
-    if !text.is_empty() {
-        w.write_event(Event::Text(BytesText::new(text)))?;
-    }
+    // Always emit an Event::Text (even when empty) so quick-xml's indenter never
+    // inserts newlines/indentation spaces inside empty elements like <Value></Value>.
+    w.write_event(Event::Text(BytesText::new(text)))?;
     w.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
@@ -91,35 +91,69 @@ fn start_component<'a>(name: &'a str) -> BytesStart<'a> {
     comp
 }
 
-fn write_windows_pe_pass(w: &mut XmlWriter, config: &LobotomyConfig) -> Result<(), std::io::Error> {
-    if !config.bypass_tpm_checks {
-        return Ok(());
+fn write_international_settings(
+    w: &mut XmlWriter,
+    config: &LobotomyConfig,
+    winpe: bool,
+) -> Result<(), std::io::Error> {
+    let comp_name = if winpe {
+        "Microsoft-Windows-International-Core-WinPE"
+    } else {
+        "Microsoft-Windows-International-Core"
+    };
+    let ui_lang = config.effective_ui_language();
+    let region_locale = config.effective_region_locale();
+    let input_locale = config.effective_input_locale();
+
+    w.write_event(Event::Start(start_component(comp_name)))?;
+
+    if winpe {
+        w.write_event(Event::Start(BytesStart::new("SetupUILanguage")))?;
+        write_text_element(w, "UILanguage", ui_lang)?;
+        w.write_event(Event::End(BytesEnd::new("SetupUILanguage")))?;
     }
 
+    write_text_element(w, "InputLocale", input_locale)?;
+    write_text_element(w, "SystemLocale", region_locale)?;
+    write_text_element(w, "UILanguage", ui_lang)?;
+    write_text_element(w, "UILanguageFallback", ui_lang)?;
+    write_text_element(w, "UserLocale", region_locale)?;
+
+    w.write_event(Event::End(BytesEnd::new("component")))?;
+    Ok(())
+}
+
+fn write_windows_pe_pass(w: &mut XmlWriter, config: &LobotomyConfig) -> Result<(), std::io::Error> {
     let mut settings = BytesStart::new("settings");
     settings.push_attribute(("pass", "windowsPE"));
     w.write_event(Event::Start(settings))?;
 
-    w.write_event(Event::Start(start_component("Microsoft-Windows-Setup")))?;
-    w.write_event(Event::Start(BytesStart::new("RunSynchronous")))?;
+    // Pre-fill Windows Setup language, region & keyboard so you never enter them twice.
+    write_international_settings(w, config, true)?;
 
-    for (idx, (value_name, description)) in LABCONFIG_BYPASS_KEYS.iter().enumerate() {
-        let mut cmd = BytesStart::new("RunSynchronousCommand");
-        cmd.push_attribute(("wcm:action", "add"));
-        w.write_event(Event::Start(cmd))?;
+    if config.bypass_tpm_checks {
+        w.write_event(Event::Start(start_component("Microsoft-Windows-Setup")))?;
+        w.write_event(Event::Start(BytesStart::new("RunSynchronous")))?;
 
-        write_text_element(w, "Order", &(idx + 1).to_string())?;
-        write_text_element(w, "Description", description)?;
-        let reg_cmd = format!(
-            r#"reg.exe add "HKLM\SYSTEM\Setup\LabConfig" /v {value_name} /t REG_DWORD /d 1 /f"#
-        );
-        write_text_element(w, "Path", &reg_cmd)?;
+        for (idx, (value_name, description)) in LABCONFIG_BYPASS_KEYS.iter().enumerate() {
+            let mut cmd = BytesStart::new("RunSynchronousCommand");
+            cmd.push_attribute(("wcm:action", "add"));
+            w.write_event(Event::Start(cmd))?;
 
-        w.write_event(Event::End(BytesEnd::new("RunSynchronousCommand")))?;
+            write_text_element(w, "Order", &(idx + 1).to_string())?;
+            write_text_element(w, "Description", description)?;
+            let reg_cmd = format!(
+                r#"reg.exe add "HKLM\SYSTEM\Setup\LabConfig" /v {value_name} /t REG_DWORD /d 1 /f"#
+            );
+            write_text_element(w, "Path", &reg_cmd)?;
+
+            w.write_event(Event::End(BytesEnd::new("RunSynchronousCommand")))?;
+        }
+
+        w.write_event(Event::End(BytesEnd::new("RunSynchronous")))?;
+        w.write_event(Event::End(BytesEnd::new("component")))?;
     }
 
-    w.write_event(Event::End(BytesEnd::new("RunSynchronous")))?;
-    w.write_event(Event::End(BytesEnd::new("component")))?;
     w.write_event(Event::End(BytesEnd::new("settings")))?;
     Ok(())
 }
@@ -164,6 +198,9 @@ fn write_oobe_system_pass(
     let mut settings = BytesStart::new("settings");
     settings.push_attribute(("pass", "oobeSystem"));
     w.write_event(Event::Start(settings))?;
+
+    // Skip Windows 11 OOBE Region, Keyboard & Second Keyboard screens automatically.
+    write_international_settings(w, config, false)?;
 
     w.write_event(Event::Start(start_component(
         "Microsoft-Windows-Shell-Setup",

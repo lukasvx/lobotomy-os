@@ -12,7 +12,9 @@ use eframe::egui::{
     self, Align, Align2, Color32, ComboBox, CornerRadius, FontId, Frame, Layout, Margin,
     ProgressBar, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2, Visuals,
 };
-use lobotomy_os::config::{validate_config, ConsoleLauncher, LobotomyConfig};
+use lobotomy_os::config::{
+    validate_config, ConsoleLauncher, KeyboardLayout, LobotomyConfig, WindowsLanguage,
+};
 use lobotomy_os::drive_utils::{detect_removable_drives, write_deployment_kit, DetectedDrive};
 use lobotomy_os::iso_builder::write_kit_iso;
 use lobotomy_os::preset::{load_preset, save_preset};
@@ -769,7 +771,7 @@ impl LobotomyApp {
     }
 
     fn render_account_card(&mut self, ui: &mut egui::Ui) {
-        card_frame(ui, "1. ACCOUNT & LOGIN", |ui| {
+        card_frame(ui, "1. ACCOUNT, LANGUAGE & KEYBOARD", |ui| {
             label_with_info(
                 ui,
                 "Local Username",
@@ -824,6 +826,38 @@ impl LobotomyApp {
                 "Automatically signs into your account when turning on the PC so you never need a keyboard to log in.",
                 true,
             );
+
+            ui.add_space(8.0);
+            label_with_info(
+                ui,
+                "Windows ISO Language",
+                "Must match the language of your downloaded Windows 11 ISO (e.g., en-US for an English ISO). Configured once here so Windows Setup and OOBE skip all language prompts.",
+            );
+            ui.add_space(2.0);
+            ComboBox::from_id_salt("windows_language_combo")
+                .width(ui.available_width())
+                .selected_text(self.config.windows_language.label())
+                .show_ui(ui, |ui| {
+                    for &lang in WindowsLanguage::ALL {
+                        ui.selectable_value(&mut self.config.windows_language, lang, lang.label());
+                    }
+                });
+
+            ui.add_space(6.0);
+            label_with_info(
+                ui,
+                "Region & Keyboard Layout",
+                "Sets your regional format and keyboard layout once (for example, Germany QWERTZ with an English ISO) so neither Windows Setup nor OOBE asks again.",
+            );
+            ui.add_space(2.0);
+            ComboBox::from_id_salt("keyboard_layout_combo")
+                .width(ui.available_width())
+                .selected_text(self.config.keyboard_layout.label())
+                .show_ui(ui, |ui| {
+                    for &kb in KeyboardLayout::ALL {
+                        ui.selectable_value(&mut self.config.keyboard_layout, kb, kb.label());
+                    }
+                });
         });
     }
 

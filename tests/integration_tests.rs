@@ -6,7 +6,8 @@
 //! and JSON preset serialization/password-redaction tests.
 
 use lobotomy_os::config::{
-    validate_config, validate_custom_launcher, validate_username, ConsoleLauncher, LobotomyConfig,
+    validate_config, validate_custom_launcher, validate_username, ConsoleLauncher, KeyboardLayout,
+    LobotomyConfig, WindowsLanguage,
 };
 use lobotomy_os::drive_utils::{
     check_windows_installer_media, detect_windows_install_usbs, encode_autounattend_bytes,
@@ -198,7 +199,11 @@ fn test_default_xml_structure_and_escaping() {
     assert!(xml_text.contains("BypassNRO"));
 
     let (passes, values) = extract_xml_elements(&xml_text);
-    assert_eq!(passes, vec!["specialize", "oobeSystem"]);
+    assert_eq!(passes, vec!["windowsPE", "specialize", "oobeSystem"]);
+    // LabConfig bypasses must NOT be emitted when bypass_tpm_checks is false.
+    assert!(!xml_text.contains("BypassTPMCheck"));
+    assert!(xml_text.contains("Microsoft-Windows-International-Core-WinPE"));
+    assert!(xml_text.contains("Microsoft-Windows-International-Core"));
 
     let acct_name = values
         .get("unattend/settings/component/UserAccounts/LocalAccounts/LocalAccount/Name")
@@ -249,6 +254,85 @@ fn test_tpm_bypass_and_no_autologin() {
     assert!(xml_text.contains("BypassStorageCheck"));
     assert!(xml_text.contains("BypassCPUCheck"));
     assert!(!values.contains_key("unattend/settings/component/AutoLogon/Username"));
+
+    // Regression test: empty password must serialize as exact <Value></Value> with zero
+    // embedded newlines or indentation spaces (otherwise Windows sets whitespace as password).
+    assert!(xml_text.contains("<Value></Value>"));
+    assert!(!xml_text.contains("<Value>\n"));
+    assert!(!xml_text.contains("<Value>\r\n"));
+    assert_eq!(
+        values
+            .get("unattend/settings/component/UserAccounts/LocalAccounts/LocalAccount/Password/Value")
+            .map(String::as_str),
+        Some("")
+    );
+}
+
+#[test]
+fn test_empty_password_with_autologin_has_no_whitespace_in_value() {
+    let cfg = LobotomyConfig {
+        username: "Console".to_string(),
+        password: String::new(),
+        auto_login: true,
+        ..Default::default()
+    };
+
+    let xml_text = generate_autounattend_xml(&cfg).expect("generate XML");
+    assert_eq!(xml_text.matches("<Value></Value>").count(), 2);
+    assert!(!xml_text.contains("<Value>\n"));
+    assert!(!xml_text.contains("<Value>\r\n"));
+
+    let (_, values) = extract_xml_elements(&xml_text);
+    assert_eq!(
+        values
+            .get("unattend/settings/component/UserAccounts/LocalAccounts/LocalAccount/Password/Value")
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        values
+            .get("unattend/settings/component/AutoLogon/Password/Value")
+            .map(String::as_str),
+        Some("")
+    );
+}
+
+#[test]
+fn test_international_language_and_keyboard_override_in_both_passes() {
+    let cfg = LobotomyConfig {
+        username: "Console".to_string(),
+        windows_language: WindowsLanguage::EnUs,
+        keyboard_layout: KeyboardLayout::GermanQwertz,
+        ..Default::default()
+    };
+
+    let xml_text = generate_autounattend_xml(&cfg).expect("generate XML");
+    assert_eq!(
+        xml_text.matches("<UILanguage>en-US</UILanguage>").count(),
+        3
+    );
+    assert_eq!(
+        xml_text
+            .matches("<UILanguageFallback>en-US</UILanguageFallback>")
+            .count(),
+        2
+    );
+    assert_eq!(
+        xml_text
+            .matches("<SystemLocale>de-DE</SystemLocale>")
+            .count(),
+        2
+    );
+    assert_eq!(
+        xml_text.matches("<UserLocale>de-DE</UserLocale>").count(),
+        2
+    );
+    assert_eq!(
+        xml_text
+            .matches("<InputLocale>0407:00000407</InputLocale>")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -277,6 +361,8 @@ fn test_all_config_combinations_parse_cleanly_in_powershell() {
                     username: "O'Brien$1`x".to_string(),
                     password: String::new(),
                     auto_login: true,
+                    windows_language: WindowsLanguage::EnUs,
+                    keyboard_layout: KeyboardLayout::MatchLanguage,
                     launcher,
                     custom_launcher_path: r"C:\O'Brien Games\MyLauncher.exe".to_string(),
                     custom_launcher_args: "--fullscreen --profile 'Living Room' $x".to_string(),
@@ -681,6 +767,8 @@ fn test_preset_save_load_and_password_redaction() {
         username: "LivingRoom".to_string(),
         password: "SuperSecretPassword!".to_string(),
         auto_login: true,
+        windows_language: WindowsLanguage::EnUs,
+        keyboard_layout: KeyboardLayout::GermanQwertz,
         launcher: ConsoleLauncher::Custom,
         custom_launcher_path: r"C:\LaunchBox\BigBox.exe".to_string(),
         custom_launcher_args: "--fullscreen".to_string(),
