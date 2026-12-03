@@ -1,15 +1,7 @@
-# Python bytecode & caches
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
+# Rust build outputs
+/target/
 
-# Virtual environments
-.venv/
-venv/
-ENV/
-
-# Generated deployment kits & ISOs
+# Generated deployment kits, presets, & ISOs
 lobotomy-kit/
 *.iso
 

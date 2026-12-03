@@ -1,18 +1,18 @@
-"""Windows 11 console-setup.ps1 PowerShell script generator for LobotomyOS.
+//! Windows 11 `console-setup.ps1` PowerShell script generator for LobotomyOS.
+//!
+//! Generates a self-contained, heavily logged Windows PowerShell 5.1 first-boot
+//! script that safely debloats Windows 11, installs gaming runtimes and the
+//! selected console launcher via `winget`, applies gaming/telemetry tweaks,
+//! optionally replaces the Winlogon shell (only after verifying the launcher
+//! executable exists on disk), and installs the `Ctrl+Alt+Shift+E` emergency
+//! fallback hotkey listener.
 
-Generates a self-contained, heavily logged first-boot PowerShell script that
-debloats Windows 11 safely, installs gaming runtimes and the selected console
-launcher via winget, applies gaming/telemetry tweaks, optionally replaces the
-Winlogon shell, and installs the Ctrl+Alt+Shift+E emergency fallback script.
-"""
+use crate::config::{validate_config, ConsoleLauncher, LobotomyConfig};
+use thiserror::Error;
 
-from __future__ import annotations
-
-from config import ConsoleLauncher, LobotomyConfig, validate_config
-
-# Bloatware packages safe to remove without breaking Microsoft Store,
-# Xbox identity/gaming services, or kernel-level Anti-Cheat dependencies.
-BLOATWARE_APPX_PATTERNS: tuple[str, ...] = (
+/// Bloatware Appx patterns safe to remove without breaking Microsoft Store,
+/// App Installer (`winget`), Xbox Identity/Gaming Services, or Anti-Cheat dependencies.
+pub const BLOATWARE_APPX_PATTERNS: &[&str] = &[
     "MSTeams",
     "MicrosoftTeams",
     "MicrosoftWindows.Client.WebExperience",
@@ -49,10 +49,10 @@ BLOATWARE_APPX_PATTERNS: tuple[str, ...] = (
     "Microsoft.WindowsCommunicationsApps",
     "Microsoft.WindowsSoundRecorder",
     "Microsoft.DevHome",
-)
+];
 
-# Explicit safeguard list: never remove core Store, winget, or Xbox Gaming Services.
-PROTECTED_APPX_NAMES: tuple[str, ...] = (
+/// Explicit safeguard list: never remove core Store, `winget`, or Xbox Gaming Services.
+pub const PROTECTED_APPX_NAMES: &[&str] = &[
     "Microsoft.WindowsStore",
     "Microsoft.StorePurchaseApp",
     "Microsoft.DesktopAppInstaller",
@@ -63,46 +63,67 @@ PROTECTED_APPX_NAMES: tuple[str, ...] = (
     "Microsoft.VCLibs",
     "Microsoft.UI.Xaml",
     "Microsoft.NET.Native",
-)
+];
 
-GAMING_RUNTIME_PACKAGES: tuple[tuple[str, str], ...] = (
-    ("Microsoft.VCRedist.2015+.x64", "Visual C++ 2015-2022 Redistributable (x64)"),
-    ("Microsoft.VCRedist.2015+.x86", "Visual C++ 2015-2022 Redistributable (x86)"),
-)
+/// Essential C++ runtimes always installed via `winget`.
+pub const GAMING_RUNTIME_PACKAGES: &[(&str, &str)] = &[
+    (
+        "Microsoft.VCRedist.2015+.x64",
+        "Visual C++ 2015-2022 Redistributable (x64)",
+    ),
+    (
+        "Microsoft.VCRedist.2015+.x86",
+        "Visual C++ 2015-2022 Redistributable (x86)",
+    ),
+];
 
+#[derive(Debug, Error)]
+pub enum PsGenError {
+    #[error("Invalid configuration:\n- {}", .0.join("\n- "))]
+    InvalidConfig(Vec<String>),
+}
 
-def escape_ps_single_quoted(value: str) -> str:
-    """Escape a string for safe inclusion inside PowerShell single quotes ('...').
+/// Escape a string for safe inclusion inside PowerShell single quotes (`'...'`).
+///
+/// In PowerShell, single-quoted strings treat all characters literally except
+/// for single quotes themselves, which are escaped by doubling (`''`).
+pub fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
 
-    In PowerShell, single-quoted strings treat all characters literally except
-    for single quotes themselves, which are escaped by doubling ('').
-    """
-    return value.replace("'", "''")
+fn ps_string_array(items: &[&str], indent: &str) -> String {
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| format!("{indent}'{}'", escape_ps_single_quoted(item)))
+        .collect();
+    format!("@(\n{}\n)", lines.join(",\n"))
+}
 
+fn render_header(config: &LobotomyConfig) -> String {
+    let safe_user = escape_ps_single_quoted(&config.username);
+    let safe_launcher = escape_ps_single_quoted(config.launcher.label());
+    let shell_mode = if config.effective_shell_replacement() {
+        "Shell Replacement (Winlogon)"
+    } else {
+        "Autostart / Standard"
+    };
+    let safe_shell_mode = escape_ps_single_quoted(shell_mode);
 
-def _ps_string_array(items: tuple[str, ...], indent: str = "    ") -> str:
-    lines = [f"{indent}'{escape_ps_single_quoted(item)}'" for item in items]
-    return "@(\n" + ",\n".join(lines) + "\n)"
-
-
-def _render_header(config: LobotomyConfig) -> str:
-    safe_user = escape_ps_single_quoted(config.username)
-    safe_launcher = escape_ps_single_quoted(config.launcher.value)
-    shell_mode = "Shell Replacement (Winlogon)" if config.effective_shell_replacement() else "Autostart / Standard"
-    return f"""#Requires -Version 5.1
+    format!(
+        r#"#Requires -Version 5.1
 <#
 .SYNOPSIS
     LobotomyOS First-Boot Console Setup Script
 .DESCRIPTION
     Generated by LobotomyOS Deployment Kit Builder.
     Configures Windows 11 into a streamlined gaming console environment.
-    All actions and errors are logged to C:\\LobotomyOS\\setup.log.
+    All actions and errors are logged to C:\LobotomyOS\setup.log.
 #>
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$LobotomyDir = 'C:\\LobotomyOS'
+$LobotomyDir = 'C:\LobotomyOS'
 $LogFile = Join-Path $LobotomyDir 'setup.log'
 $ConfiguredUser = '{safe_user}'
 $ConfiguredLauncher = '{safe_launcher}'
@@ -143,9 +164,9 @@ function Set-RegistryValueSafe {{
             New-Item -Path $Path -Force | Out-Null
         }}
         New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
-        Write-Log "Registry set: $Path\\$Name = $Value ($Type)"
+        Write-Log "Registry set: $Path\$Name = $Value ($Type)"
     }} catch {{
-        Write-Log "Failed to set registry $Path\\$Name : $($_.Exception.Message)" 'ERROR'
+        Write-Log "Failed to set registry $Path\$Name : $($_.Exception.Message)" 'ERROR'
     }}
 }}
 
@@ -153,7 +174,7 @@ Write-Log '=================================================================='
 Write-Log 'LobotomyOS Console Setup Starting'
 Write-Log "Target User   : $ConfiguredUser"
 Write-Log "Launcher      : $ConfiguredLauncher"
-Write-Log "Shell Mode    : {escape_ps_single_quoted(shell_mode)}"
+Write-Log "Shell Mode    : {safe_shell_mode}"
 Write-Log '=================================================================='
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -162,13 +183,16 @@ $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIde
 if (-not $isAdmin) {{
     Write-Log 'Script is not running with Administrator privileges; some system tweaks may fail.' 'WARN'
 }}
-"""
+"#
+    )
+}
 
+fn render_debloat_section() -> String {
+    let protected_array = ps_string_array(PROTECTED_APPX_NAMES, "    ");
+    let bloat_array = ps_string_array(BLOATWARE_APPX_PATTERNS, "    ");
 
-def _render_debloat_section() -> str:
-    bloat_array = _ps_string_array(BLOATWARE_APPX_PATTERNS)
-    protected_array = _ps_string_array(PROTECTED_APPX_NAMES)
-    return f"""
+    format!(
+        r#"
 # ---------------------------------------------------------------------------
 # Phase: Remove Preinstalled Bloatware (Preserving Store, Xbox Core, Anti-Cheat)
 # ---------------------------------------------------------------------------
@@ -223,30 +247,31 @@ foreach ($target in $BloatwareTargets) {{
 }}
 
 # Disable Widgets & Copilot policies cleanly
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh' -Name 'AllowNewsAndInterests' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' -Name 'TaskbarDa' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Name 'AllowNewsAndInterests' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name 'TaskbarDa' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' -Name 'TurnOffWindowsCopilot' -Value 1 -Type 'DWord'
 Write-Log 'Bloatware removal phase complete.' 'SUCCESS'
-"""
+"#
+    )
+}
 
-
-def _render_telemetry_section() -> str:
-    return """
+fn render_telemetry_section() -> &'static str {
+    r#"
 # ---------------------------------------------------------------------------
 # Phase: Disable Windows Telemetry & Ads
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Disabling Windows Telemetry and Ads...'
 
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection' -Name 'AllowTelemetry' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection' -Name 'DoNotShowFeedbackNotifications' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AdvertisingInfo' -Name 'DisabledByGroupPolicy' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Name 'Enabled' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent' -Name 'DisableWindowsConsumerFeatures' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent' -Name 'DisableSoftLanding' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy' -Name 'TailoredExperiencesWithDiagnosticDataEnabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'DoNotShowFeedbackNotifications' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo' -Name 'DisabledByGroupPolicy' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' -Name 'Enabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' -Name 'DisableWindowsConsumerFeatures' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' -Name 'DisableSoftLanding' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy' -Name 'TailoredExperiencesWithDiagnosticDataEnabled' -Value 0 -Type 'DWord'
 
-$cdmPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager'
+$cdmPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
 $cdmDisableValues = @(
     'ContentDeliveryAllowed',
     'OemPreInstalledAppsEnabled',
@@ -281,31 +306,31 @@ try {
 }
 
 Write-Log 'Telemetry and ads phase complete.' 'SUCCESS'
-"""
+"#
+}
 
-
-def _render_gamedvr_section() -> str:
-    return """
+fn render_gamedvr_section() -> &'static str {
+    r#"
 # ---------------------------------------------------------------------------
 # Phase: Disable GameDVR & Background Apps
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Disabling GameDVR and background apps...'
 
-Set-RegistryValueSafe -Path 'HKCU:\\System\\GameConfigStore' -Name 'GameDVR_Enabled' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\System\\GameConfigStore' -Name 'GameDVR_FSEBehaviorMode' -Value 2 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR' -Name 'AllowGameDVR' -Value 0 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR' -Name 'AppCaptureEnabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\System\GameConfigStore' -Name 'GameDVR_Enabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\System\GameConfigStore' -Name 'GameDVR_FSEBehaviorMode' -Value 2 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Name 'AllowGameDVR' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' -Name 'AppCaptureEnabled' -Value 0 -Type 'DWord'
 
 # Disable background app execution globally
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -Value 1 -Type 'DWord'
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy' -Name 'LetAppsRunInBackground' -Value 2 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -Value 1 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' -Name 'LetAppsRunInBackground' -Value 2 -Type 'DWord'
 
 Write-Log 'GameDVR and background apps phase complete.' 'SUCCESS'
-"""
+"#
+}
 
-
-def _render_power_plan_section() -> str:
-    return """
+fn render_power_plan_section() -> &'static str {
+    r#"
 # ---------------------------------------------------------------------------
 # Phase: Set Power Plan to High Performance
 # ---------------------------------------------------------------------------
@@ -334,22 +359,39 @@ try {
 } catch {
     Write-Log "Power plan configuration failed: $($_.Exception.Message)" 'ERROR'
 }
-"""
+"#
+}
 
+fn render_winget_section(config: &LobotomyConfig) -> String {
+    let mut packages: Vec<(&str, &str)> = GAMING_RUNTIME_PACKAGES.to_vec();
+    if let Some(launcher_pkg) = config.launcher.winget_package() {
+        packages.push(launcher_pkg);
+    }
 
-def _render_winget_section(config: LobotomyConfig) -> str:
-    packages: list[tuple[str, str]] = list(GAMING_RUNTIME_PACKAGES)
-    if config.launcher == ConsoleLauncher.PLAYNITE:
-        packages.append(("Playnite.Playnite", "Playnite Game Launcher"))
-    elif config.launcher == ConsoleLauncher.STEAM:
-        packages.append(("Valve.Steam", "Steam Client"))
+    let pkg_entries: String = packages
+        .iter()
+        .map(|(pkg_id, label)| {
+            format!(
+                "    @{{ Id = '{}'; Name = '{}' }}",
+                escape_ps_single_quoted(pkg_id),
+                escape_ps_single_quoted(label)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    pkg_entries = "\n".join(
-        f"    @{{ Id = '{escape_ps_single_quoted(pkg_id)}'; Name = '{escape_ps_single_quoted(label)}' }}"
-        for pkg_id, label in packages
-    )
+    let extra_note = match config.launcher {
+        ConsoleLauncher::EsDe => {
+            "\nWrite-Log 'ES-DE is distributed via es-de.org rather than winget; install ES-DE and run C:\\LobotomyOS\\apply-shell.ps1 if not already present.' 'INFO'\n"
+        }
+        ConsoleLauncher::Custom => {
+            "\nWrite-Log 'Custom executable launcher selected; skipping automatic launcher installation via winget.' 'INFO'\n"
+        }
+        _ => "",
+    };
 
-    return f"""
+    format!(
+        r#"
 # ---------------------------------------------------------------------------
 # Phase: Install Gaming Runtimes & Console Launcher via winget
 # ---------------------------------------------------------------------------
@@ -361,8 +403,8 @@ function Resolve-WingetPath {{
         return $cmd.Source
     }}
     $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\winget.exe'),
-        (Get-ChildItem -Path 'C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\\winget.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'),
+        (Get-ChildItem -Path 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
     )
     foreach ($candidate in $candidates) {{
         if ($candidate -and (Test-Path -LiteralPath $candidate)) {{
@@ -414,80 +456,131 @@ if (-not $WingetExe) {{
             Write-Log "Failed to install $($pkg.Id): $($_.Exception.Message)" 'ERROR'
         }}
     }}
-}}
-"""
+}}{extra_note}
+"#
+    )
+}
 
-
-def _render_shell_section(config: LobotomyConfig) -> str:
-    if config.launcher == ConsoleLauncher.DESKTOP:
-        return """
+fn render_shell_section(config: &LobotomyConfig) -> String {
+    if config.launcher == ConsoleLauncher::Desktop {
+        return r#"
 # ---------------------------------------------------------------------------
 # Phase: Console Shell Configuration (Standard Desktop)
 # ---------------------------------------------------------------------------
 Write-Log 'Standard Desktop selected; retaining default explorer.exe shell.' 'INFO'
-"""
+"#
+        .to_string();
+    }
 
-    if config.launcher == ConsoleLauncher.PLAYNITE:
-        candidate_paths = """@(
-    (Join-Path $env:LOCALAPPDATA 'Playnite\\Playnite.FullscreenApp.exe'),
-    (Join-Path $env:ProgramFiles 'Playnite\\Playnite.FullscreenApp.exe'),
-    (Join-Path ${env:ProgramFiles(x86)} 'Playnite\\Playnite.FullscreenApp.exe')
-)"""
-        default_exe = "Join-Path $env:LOCALAPPDATA 'Playnite\\Playnite.FullscreenApp.exe'"
-        extra_args = ""
-    else:  # ConsoleLauncher.STEAM
-        candidate_paths = """@(
-    (Join-Path ${env:ProgramFiles(x86)} 'Steam\\steam.exe'),
-    (Join-Path $env:ProgramFiles 'Steam\\steam.exe')
-)"""
-        default_exe = "Join-Path ${env:ProgramFiles(x86)} 'Steam\\steam.exe'"
-        extra_args = " -tenfoot"
+    let (candidate_paths, default_exe, extra_args) = match config.launcher {
+        ConsoleLauncher::Playnite => (
+            r#"@(
+    (Join-Path $env:LOCALAPPDATA 'Playnite\Playnite.FullscreenApp.exe'),
+    (Join-Path $env:ProgramFiles 'Playnite\Playnite.FullscreenApp.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Playnite\Playnite.FullscreenApp.exe')
+)"#
+            .to_string(),
+            "Join-Path $env:LOCALAPPDATA 'Playnite\\Playnite.FullscreenApp.exe'".to_string(),
+            String::new(),
+        ),
+        ConsoleLauncher::Steam => (
+            r#"@(
+    (Join-Path ${env:ProgramFiles(x86)} 'Steam\steam.exe'),
+    (Join-Path $env:ProgramFiles 'Steam\steam.exe')
+)"#
+            .to_string(),
+            "Join-Path ${env:ProgramFiles(x86)} 'Steam\\steam.exe'".to_string(),
+            " -tenfoot".to_string(),
+        ),
+        ConsoleLauncher::RetroArch => (
+            r#"@(
+    (Join-Path $env:APPDATA 'RetroArch\retroarch.exe'),
+    (Join-Path $env:LOCALAPPDATA 'RetroArch\retroarch.exe'),
+    'C:\RetroArch-Win64\retroarch.exe',
+    (Join-Path $env:ProgramFiles 'RetroArch\retroarch.exe')
+)"#
+            .to_string(),
+            "'C:\\RetroArch-Win64\\retroarch.exe'".to_string(),
+            " --fullscreen".to_string(),
+        ),
+        ConsoleLauncher::EsDe => (
+            r#"@(
+    (Join-Path $env:ProgramFiles 'ES-DE\ES-DE.exe'),
+    (Join-Path $env:LOCALAPPDATA 'ES-DE\ES-DE.exe'),
+    'C:\ES-DE\ES-DE.exe',
+    (Join-Path ${env:ProgramFiles(x86)} 'ES-DE\ES-DE.exe')
+)"#
+            .to_string(),
+            "Join-Path $env:ProgramFiles 'ES-DE\\ES-DE.exe'".to_string(),
+            String::new(),
+        ),
+        ConsoleLauncher::Custom => {
+            let escaped_path = escape_ps_single_quoted(config.custom_launcher_path.trim());
+            let expand_expr =
+                format!("[System.Environment]::ExpandEnvironmentVariables('{escaped_path}')");
+            let trimmed_args = config.custom_launcher_args.trim();
+            let formatted_args = if trimmed_args.is_empty() {
+                String::new()
+            } else {
+                format!(" {trimmed_args}")
+            };
+            (
+                format!("@(\n    ({expand_expr})\n)"),
+                expand_expr,
+                formatted_args,
+            )
+        }
+        ConsoleLauncher::Desktop => unreachable!(),
+    };
 
-    safe_extra_args = escape_ps_single_quoted(extra_args)
+    let safe_extra_args = escape_ps_single_quoted(&extra_args);
+    let safe_launcher_label = escape_ps_single_quoted(config.launcher.label());
 
-    if config.effective_shell_replacement():
-        apply_block = f"""
+    let apply_block = if config.effective_shell_replacement() {
+        r#"
 # Always write helper scripts for restoring explorer.exe or re-applying shell replacement
 $RestoreScriptPath = Join-Path $LobotomyDir 'restore-desktop.ps1'
 @'
-Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -Value 'explorer.exe'
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe'
 Write-Host 'Winlogon Shell restored to explorer.exe. Reboot to apply.'
 '@ | Set-Content -LiteralPath $RestoreScriptPath -Encoding UTF8
 
-if ($LauncherFound) {{
-    $ShellCommand = if ($LauncherArgs) {{ "`"$LauncherExe`"$LauncherArgs" }} else {{ "`"$LauncherExe`"" }}
-    Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String'
+if ($LauncherFound) {
+    $ShellCommand = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
+    Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String'
     Write-Log "Winlogon Shell replaced with: $ShellCommand" 'SUCCESS'
-}} else {{
+} else {
     Write-Log "Launcher executable not found at expected path ($LauncherExe). Skipping Winlogon Shell replacement to prevent a black screen." 'ERROR'
-    Write-Log 'Once the launcher is installed, run C:\\LobotomyOS\\apply-shell.ps1 as Administrator.' 'WARN'
+    Write-Log 'Once the launcher is installed, run C:\LobotomyOS\apply-shell.ps1 as Administrator.' 'WARN'
     $ApplyScriptPath = Join-Path $LobotomyDir 'apply-shell.ps1'
-    $ExpectedShell = if ($LauncherArgs) {{ "`"$LauncherExe`"$LauncherArgs" }} else {{ "`"$LauncherExe`"" }}
+    $ExpectedShell = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
     $EscapedExpectedShell = $ExpectedShell.Replace("'", "''")
     @(
-        "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -Value '$EscapedExpectedShell'"
+        "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value '$EscapedExpectedShell'"
         "Write-Host 'Winlogon Shell updated. Reboot to apply.'"
     ) | Set-Content -LiteralPath $ApplyScriptPath -Encoding UTF8
-}}
-"""
-    else:
-        apply_block = """
+}
+"#
+    } else {
+        r#"
 # Autostart-only mode: keep explorer.exe as shell and register launcher in HKCU Run
-Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -Value 'explorer.exe' -Type 'String'
+Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe' -Type 'String'
 $RunCommand = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
-Set-RegistryValueSafe -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'LobotomyOSLauncher' -Value $RunCommand -Type 'String'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LobotomyOSLauncher' -Value $RunCommand -Type 'String'
 if ($LauncherFound) {
     Write-Log "Configured Autostart-only launcher: $RunCommand" 'SUCCESS'
 } else {
     Write-Log "Registered Autostart entry for $RunCommand, though the executable was not yet detected on disk." 'WARN'
 }
-"""
+"#
+    };
 
-    return f"""
+    format!(
+        r#"
 # ---------------------------------------------------------------------------
 # Phase: Configure Console Shell
 # ---------------------------------------------------------------------------
-Write-Log 'Phase: Configuring console shell ({escape_ps_single_quoted(config.launcher.value)})...'
+Write-Log 'Phase: Configuring console shell ({safe_launcher_label})...'
 
 $LauncherCandidates = {candidate_paths}
 $LauncherArgs = '{safe_extra_args}'
@@ -506,11 +599,12 @@ if (-not $LauncherExe) {{
     $LauncherExe = {default_exe}
 }}
 {apply_block}
-"""
+"#
+    )
+}
 
-
-def _render_emergency_fallback_section() -> str:
-    return r"""
+fn render_emergency_fallback_section() -> &'static str {
+    r##"
 # ---------------------------------------------------------------------------
 # Phase: Install Emergency Fallback Hotkey (Ctrl+Alt+Shift+E -> explorer.exe)
 # ---------------------------------------------------------------------------
@@ -605,23 +699,26 @@ try {
 } catch {
     Write-Log "Failed to install emergency fallback hotkey script: $($_.Exception.Message)" 'ERROR'
 }
-"""
+"##
+}
 
-
-def _render_footer(config: LobotomyConfig) -> str:
-    reboot_note = (
+fn render_footer(config: &LobotomyConfig) -> String {
+    let reboot_note = if config.effective_shell_replacement() {
         "Rebooting in 15 seconds to enter console mode (run 'shutdown /a' to cancel)."
-        if config.effective_shell_replacement()
-        else "LobotomyOS setup complete! Rebooting in 15 seconds to apply all tweaks (run 'shutdown /a' to cancel)."
-    )
-    return f"""
+    } else {
+        "LobotomyOS setup complete! Rebooting in 15 seconds to apply all tweaks (run 'shutdown /a' to cancel)."
+    };
+    let safe_note = escape_ps_single_quoted(reboot_note);
+
+    format!(
+        r#"
 # ---------------------------------------------------------------------------
 # Completion
 # ---------------------------------------------------------------------------
 Write-Log '=================================================================='
 Write-Log 'LobotomyOS Console Setup Finished' 'SUCCESS'
-Write-Log 'Full log saved at: C:\\LobotomyOS\\setup.log'
-Write-Log '{escape_ps_single_quoted(reboot_note)}'
+Write-Log 'Full log saved at: C:\LobotomyOS\setup.log'
+Write-Log '{safe_note}'
 Write-Log '=================================================================='
 
 try {{
@@ -629,48 +726,67 @@ try {{
 }} catch {{
     Write-Log "Automatic reboot could not be scheduled: $($_.Exception.Message)" 'WARN'
 }}
-"""
+"#
+    )
+}
 
+/// Build the complete `console-setup.ps1` script for the given configuration.
+pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsGenError> {
+    let errors = validate_config(config);
+    if !errors.is_empty() {
+        return Err(PsGenError::InvalidConfig(errors));
+    }
 
-def generate_console_setup_ps1(config: LobotomyConfig) -> str:
-    """Build the complete console-setup.ps1 script for the given configuration.
+    let mut sections: Vec<String> = vec![render_header(config)];
 
-    Raises:
-        ValueError: If the provided configuration fails validation.
-    """
-    errors = validate_config(config)
-    if errors:
-        raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
+    if config.remove_bloatware {
+        sections.push(render_debloat_section());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping bloatware removal (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
 
-    sections: list[str] = [_render_header(config)]
+    if config.disable_telemetry {
+        sections.push(render_telemetry_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping telemetry tweaks (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
 
-    if config.remove_bloatware:
-        sections.append(_render_debloat_section())
-    else:
-        sections.append("\nWrite-Log 'Skipping bloatware removal (disabled in kit configuration).' 'INFO'\n")
+    if config.disable_gamedvr {
+        sections.push(render_gamedvr_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping GameDVR tweaks (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
 
-    if config.disable_telemetry:
-        sections.append(_render_telemetry_section())
-    else:
-        sections.append("\nWrite-Log 'Skipping telemetry tweaks (disabled in kit configuration).' 'INFO'\n")
+    if config.high_performance_power {
+        sections.push(render_power_plan_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping High Performance power plan (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
 
-    if config.disable_gamedvr:
-        sections.append(_render_gamedvr_section())
-    else:
-        sections.append("\nWrite-Log 'Skipping GameDVR tweaks (disabled in kit configuration).' 'INFO'\n")
+    sections.push(render_winget_section(config));
+    sections.push(render_shell_section(config));
 
-    if config.high_performance_power:
-        sections.append(_render_power_plan_section())
-    else:
-        sections.append("\nWrite-Log 'Skipping High Performance power plan (disabled in kit configuration).' 'INFO'\n")
+    if config.emergency_fallback {
+        sections.push(render_emergency_fallback_section().to_string());
+    } else {
+        sections.push(
+            "\nWrite-Log 'Skipping emergency fallback script (disabled in kit configuration).' 'INFO'\n"
+                .to_string(),
+        );
+    }
 
-    sections.append(_render_winget_section(config))
-    sections.append(_render_shell_section(config))
-
-    if config.emergency_fallback:
-        sections.append(_render_emergency_fallback_section())
-    else:
-        sections.append("\nWrite-Log 'Skipping emergency fallback script (disabled in kit configuration).' 'INFO'\n")
-
-    sections.append(_render_footer(config))
-    return "\n".join(sections).lstrip("\n")
+    sections.push(render_footer(config));
+    Ok(sections.join("\n").trim_start_matches('\n').to_string())
+}
