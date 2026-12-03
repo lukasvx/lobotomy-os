@@ -4,7 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const WINDOWS_IMAGE_CANDIDATES: &[&str] = &[r"sources\install.wim", r"sources\install.esd"];
+pub const WINDOWS_IMAGE_CANDIDATES: &[&str] = &[
+    r"sources\install.wim",
+    r"sources\install.esd",
+    r"sources\install.swm",
+];
 
 /// UTF-8 Byte Order Mark required for Windows PowerShell 5.1 script decoding.
 pub const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -37,6 +41,20 @@ impl DetectedDrive {
                 self.root.display()
             ),
         }
+    }
+
+    /// Display label used in the Direct USB Flash picker (shows size and volume label).
+    pub fn flash_display_name(&self) -> String {
+        let label_part = if self.label.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.label)
+        };
+        format!(
+            "USB {}{label_part} ({:.1} GB)",
+            self.root.display(),
+            self.total_gb
+        )
     }
 }
 

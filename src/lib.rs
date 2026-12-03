@@ -9,6 +9,7 @@ pub mod drive_utils;
 pub mod iso_builder;
 pub mod preset;
 pub mod ps_generator;
+pub mod usb_flasher;
 pub mod xml_generator;
 
 pub const APP_TITLE: &str = "LobotomyOS";

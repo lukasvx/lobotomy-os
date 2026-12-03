@@ -18,6 +18,9 @@ use lobotomy_os::ps_generator::{
     escape_ps_single_quoted, generate_console_setup_ps1, BLOATWARE_APPX_PATTERNS,
     PROTECTED_APPX_NAMES,
 };
+use lobotomy_os::usb_flasher::{
+    drive_letter_from_root, generate_usb_flash_ps1, validate_flash_request, UsbFlashRequest,
+};
 use lobotomy_os::xml_generator::{generate_autounattend_xml, UNATTEND_NS};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -429,6 +432,12 @@ fn test_check_windows_installer_media() {
 
     let sources = root.join("sources");
     fs::create_dir(&sources).expect("mkdir sources");
+    fs::write(sources.join("install.swm"), b"mock").expect("write swm");
+    assert_eq!(
+        check_windows_installer_media(root),
+        Some(r"sources\install.swm")
+    );
+
     fs::write(sources.join("install.esd"), b"mock").expect("write esd");
     assert_eq!(
         check_windows_installer_media(root),
@@ -440,6 +449,58 @@ fn test_check_windows_installer_media() {
         check_windows_installer_media(root),
         Some(r"sources\install.wim")
     );
+}
+
+#[test]
+fn test_usb_flash_request_validation_and_ps1_ast() {
+    use std::path::PathBuf;
+
+    assert_eq!(drive_letter_from_root(&PathBuf::from(r"E:\")), Some('E'));
+    assert_eq!(drive_letter_from_root(&PathBuf::from(r"f:\")), Some('F'));
+    assert_eq!(drive_letter_from_root(&PathBuf::from("/mnt/usb")), None);
+
+    let dir = tempdir().expect("tempdir");
+    let fake_iso = dir.path().join("Win11_24H2.iso");
+    let not_iso = dir.path().join("notes.txt");
+    fs::write(&fake_iso, b"mock-iso").expect("write iso");
+    fs::write(&not_iso, b"text").expect("write txt");
+
+    let valid_req = UsbFlashRequest {
+        iso_path: fake_iso.clone(),
+        target_drive_letter: 'E',
+        xml_content: "<unattend/>".to_string(),
+        ps_content: "Write-Host 'hi'".to_string(),
+    };
+    assert!(validate_flash_request(&valid_req).is_ok());
+
+    // System drive C: must always be rejected.
+    let mut c_drive_req = valid_req.clone();
+    c_drive_req.target_drive_letter = 'C';
+    assert!(validate_flash_request(&c_drive_req).is_err());
+
+    // Non-.iso extension rejected.
+    let mut txt_req = valid_req.clone();
+    txt_req.iso_path = not_iso;
+    assert!(validate_flash_request(&txt_req).is_err());
+
+    // Missing ISO file rejected.
+    let mut missing_req = valid_req.clone();
+    missing_req.iso_path = dir.path().join("does-not-exist.iso");
+    assert!(validate_flash_request(&missing_req).is_err());
+
+    // Generate flash PowerShell 5.1 script with tricky apostrophe path and validate syntax.
+    let script = generate_usb_flash_ps1(
+        &PathBuf::from(r"C:\O'Brien's ISOs\Win11_English_x64.iso"),
+        'E',
+        &PathBuf::from(r"C:\Temp\O'Brien\staging"),
+        &PathBuf::from(r"C:\Temp\O'Brien\progress.log"),
+    );
+    assert!(script.contains("O''Brien''s ISOs"));
+    assert!(script.contains("BusType -ne 'USB'"));
+    assert!(script.contains("IsSystem -or $disk.IsBoot"));
+    assert!(script.contains("dism.exe /Split-Image"));
+    assert!(script.contains("Dismount-DiskImage"));
+    assert_powershell_syntax_valid(&script);
 }
 
 #[test]

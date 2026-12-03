@@ -8,7 +8,8 @@
 
 ## Features
 
-- **Single Standalone Rust Binary:** Fast, minimalist dark-mode desktop GUI (`eframe`/`egui`) with zero Python, Node, or WebView runtime dependencies.
+- **Direct Windows 11 ISO-to-USB Flasher (No Rufus Needed):** Select an official Microsoft Windows 11 `.iso` and any 8 GB+ USB stick directly inside LobotomyOS. It verifies the ISO first, formats the USB as bootable UEFI FAT32, automatically splits `sources\install.wim` (>4 GB) via Windows' built-in `dism.exe /Split-Image` so Secure Boot stays enabled, and installs `autounattend.xml` + `console-setup.ps1` automatically.
+- **Beginner-Friendly Dark-Mode GUI:** Single standalone Rust binary (`eframe`/`egui`) with `(Recommended)` labels, hoverable info (`i`) tooltips on every option, and power-user settings tucked cleanly into a collapsed **Advanced Options** section.
 - **Account & Boot Configuration:** Creates an offline local administrator account (`BypassNRO`, no Microsoft Account required) with an optional password and automatic logon.
 - **Console Shell Modes & Launchers:**
   - **Playnite Fullscreen** (default), **Steam Big Picture**, **RetroArch**, **ES-DE (EmulationStation)**, **Custom Executable** (`.exe` + optional arguments), or **Standard Desktop**.
@@ -23,7 +24,7 @@
   - Optional Windows 11 `LabConfig` TPM / RAM / SecureBoot / Storage / CPU bypasses for legacy hardware or test VMs.
 - **Automated Gaming Setup via `winget`:** Silently installs Visual C++ 2015–2022 Redistributables (`x64` & `x86`) and supported console launchers (`Playnite.Playnite`, `Valve.Steam`, or `Libretro.RetroArch`).
 - **Emergency Desktop Fallback (`Ctrl+Alt+Shift+E`):** Registers a lightweight, zero-polling Win32 `RegisterHotKey` listener as an `AtLogOn` Scheduled Task that launches `explorer.exe` on demand if the console shell crashes or desktop access is needed.
-- **Target Auto-Detection & Logging:** Auto-detects removable USB drives verified to contain `sources\install.wim` or `sources\install.esd`, exports to a local folder, or builds `kit.iso`. First-boot actions and errors are logged to `C:\LobotomyOS\setup.log`.
+- **Target Auto-Detection & Logging:** Auto-detects removable USB drives (both blank sticks for direct flashing and drives verified to contain `sources\install.wim`, `install.esd`, or `install.swm`), exports to a local folder, or builds `kit.iso`. First-boot actions and errors are logged to `C:\LobotomyOS\setup.log`.
 
 ---
 
@@ -40,6 +41,7 @@ lobotomy-os/
 │   ├── xml_generator.rs        # Validated Windows 11 autounattend.xml generator (quick-xml)
 │   ├── ps_generator.rs         # Windows PowerShell 5.1 console-setup.ps1 & fallback generator
 │   ├── drive_utils.rs          # Win32 removable USB detection & CRLF/BOM kit writer
+│   ├── usb_flasher.rs          # Native Windows 11 ISO-to-USB UEFI FAT32 flasher (auto DISM split)
 │   ├── iso_builder.rs          # Pure-Rust ISO 9660 + Joliet kit.iso builder
 │   └── preset.rs               # JSON preset save/load (password-redacted by default)
 ├── tests/
@@ -74,13 +76,16 @@ cargo test --verbose
 
 ---
 
-## Deploying to an Official Windows 11 USB Drive
+## Flashing a Bootable Windows 11 Console USB (No Rufus Needed)
 
-1. Create a standard Windows 11 installation USB using Microsoft's official Media Creation Tool or Rufus with an official Microsoft Windows 11 ISO.
-2. Plug in the USB drive and open **LobotomyOS** (click **Refresh** if you plugged it in after launch).
-3. Select the verified USB drive from **Target Output** (LobotomyOS verifies `sources\install.wim` or `sources\install.esd` exists).
-4. Configure your username, console launcher, and tweaks (or click **Load Preset...**), then click **Perform Lobotomy (Generate Kit)**.
-5. Boot the target PC from the USB drive. Windows Setup will automatically detect `autounattend.xml` at the root of the USB, create your local account, skip Microsoft Account prompts, and run `console-setup.ps1` automatically on first logon.
+1. Download an **official Windows 11 `.iso`** from Microsoft.
+2. Plug in an **8 GB+ USB stick** and open **LobotomyOS** (`lobotomy-os.exe`).
+3. Set your username (password optional) and choose your console launcher (default: **Playnite Fullscreen (Recommended)**). *(Optional: expand **Advanced Options** to customize shell replacement, debloat tweaks, TPM bypasses, recovery hotkey, or presets.)*
+4. Under **Target Output**, keep **Flash Windows 11 ISO + Kit to USB (Recommended)** selected, browse to your official Windows 11 `.iso`, select your USB stick, and click **Flash Windows 11 USB & Perform Lobotomy**.
+5. Confirm the erase dialog and approve the Windows UAC prompt. LobotomyOS formats the USB as UEFI FAT32, copies Windows Setup (automatically splitting `install.wim` >4 GB via DISM for Secure Boot compatibility), and writes `autounattend.xml` + `console-setup.ps1`.
+6. Boot your console PC from the USB stick — Windows installs with zero Microsoft Account prompts and reboots straight into your console launcher.
+
+*(Already have a Windows 11 USB created with Media Creation Tool or Rufus? Switch Installation Method to **Add Kit to Existing Windows 11 USB** to add LobotomyOS without erasing the stick.)*
 
 ---
 
