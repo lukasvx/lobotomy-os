@@ -138,7 +138,7 @@ impl WindowsLanguage {
             WindowsLanguage::FrFr => "040c:0000040c",
             WindowsLanguage::EsEs => "0c0a:0000040a",
             WindowsLanguage::ItIt => "0410:00000410",
-            WindowsLanguage::PtBr => "0416:00000416",
+            WindowsLanguage::PtBr => "0416:00010416",
             WindowsLanguage::NlNl => "0413:00020409",
             WindowsLanguage::PlPl => "0415:00000415",
             WindowsLanguage::SvSe => "041d:0000041d",
@@ -221,7 +221,7 @@ impl KeyboardLayout {
             KeyboardLayout::FrenchAzerty => "040c:0000040c",
             KeyboardLayout::Spanish => "0c0a:0000040a",
             KeyboardLayout::Italian => "0410:00000410",
-            KeyboardLayout::PortugueseBr => "0416:00000416",
+            KeyboardLayout::PortugueseBr => "0416:00010416",
             KeyboardLayout::DutchUsIntl => "0413:00020409",
             KeyboardLayout::Polish => "0415:00000415",
             KeyboardLayout::Swedish => "041d:0000041d",
@@ -259,11 +259,22 @@ const ILLEGAL_USERNAME_CHARS: &[char] = &[
 /// Windows disallows these characters inside executable file paths (besides drive `:`).
 const ILLEGAL_PATH_CHARS: &[char] = &['"', '<', '>', '|', '?', '*'];
 
-/// Reserved Windows device names and built-in account names.
+/// Reserved Windows device names, built-in account/group names (SAM namespace), and profile folders.
 const RESERVED_USERNAMES: &[&str] = &[
     "administrator",
+    "administrators",
     "guest",
+    "guests",
+    "users",
+    "everyone",
+    "power users",
+    "backup operators",
+    "remote desktop users",
+    "default",
+    "default user",
     "defaultaccount",
+    "public",
+    "all users",
     "wdagutilityaccount",
     "system",
     "localservice",
@@ -363,10 +374,7 @@ impl LobotomyConfig {
 }
 
 fn contains_control_char(s: &str) -> bool {
-    s.chars().any(|c| {
-        let code = c as u32;
-        code <= 0x1F || code == 0x7F
-    })
+    s.chars().any(char::is_control)
 }
 
 /// Validate a Windows local account username and return human-readable error messages.
@@ -501,11 +509,25 @@ pub fn validate_custom_launcher(path: &str, args: &str) -> Vec<String> {
             ));
         }
 
-        if !is_valid_windows_exe_prefix(path) {
+        let has_valid_prefix = is_valid_windows_exe_prefix(path);
+        if !has_valid_prefix {
             errors.push(
                 "Custom launcher path must be an absolute Windows path (e.g. C:\\LaunchBox\\BigBox.exe or %LOCALAPPDATA%\\App\\launcher.exe)."
                     .to_string(),
             );
+        } else {
+            // Reject colons outside the leading drive-letter prefix (e.g. C:\foo:bar\app.exe).
+            let rest = if path.as_bytes().get(1) == Some(&b':') {
+                &path[2..]
+            } else {
+                path
+            };
+            if rest.contains(':') {
+                errors.push(
+                    "Custom launcher path must not contain ':' outside the drive prefix."
+                        .to_string(),
+                );
+            }
         }
 
         if !path.to_ascii_lowercase().ends_with(".exe") {
@@ -537,6 +559,20 @@ pub fn validate_config(config: &LobotomyConfig) -> Vec<String> {
             &config.custom_launcher_path,
             &config.custom_launcher_args,
         ));
+        if config.effective_shell_replacement() {
+            if config.custom_launcher_path.contains(',') {
+                errors.push(
+                    "Custom launcher path cannot contain commas (',') when Winlogon Shell Replacement is enabled."
+                        .to_string(),
+                );
+            }
+            if config.custom_launcher_args.contains(',') {
+                errors.push(
+                    "Custom launcher arguments cannot contain commas (',') when Winlogon Shell Replacement is enabled."
+                        .to_string(),
+                );
+            }
+        }
     }
 
     errors

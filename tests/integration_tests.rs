@@ -13,14 +13,17 @@ use lobotomy_os::drive_utils::{
     check_windows_installer_media, detect_windows_install_usbs, encode_autounattend_bytes,
     encode_console_setup_bytes, write_deployment_kit, UTF8_BOM,
 };
-use lobotomy_os::iso_builder::{write_kit_iso, SECTOR_SIZE};
+use lobotomy_os::iso_builder::{
+    build_iso_image, write_kit_iso, IsoError, IsoInputFile, SECTOR_SIZE,
+};
 use lobotomy_os::preset::{deserialize_preset, load_preset, save_preset, serialize_preset};
 use lobotomy_os::ps_generator::{
     escape_ps_single_quoted, generate_console_setup_ps1, BLOATWARE_APPX_PATTERNS,
     PROTECTED_APPX_NAMES,
 };
 use lobotomy_os::usb_flasher::{
-    drive_letter_from_root, generate_usb_flash_ps1, validate_flash_request, UsbFlashRequest,
+    build_usb_flash_launcher_cmd, drain_progress_log_content, drive_letter_from_root,
+    generate_usb_flash_ps1, resolve_iso_path, validate_flash_request, FlashUpdate, UsbFlashRequest,
 };
 use lobotomy_os::xml_generator::{generate_autounattend_xml, UNATTEND_NS};
 use quick_xml::events::Event;
@@ -133,6 +136,13 @@ fn test_invalid_usernames() {
         "...",
         "User.",
         "Administrator",
+        "Administrators",
+        "Users",
+        "Guests",
+        "Everyone",
+        "Default",
+        "Public",
+        "All Users",
         "CON",
         "User\nName",
     ];
@@ -596,7 +606,9 @@ fn test_usb_flash_request_validation_and_ps1_ast() {
     assert!(script.contains("BusType -ne 'USB'"));
     assert!(script.contains("IsSystem -or $disk.IsBoot"));
     assert!(script.contains("dism.exe /Split-Image"));
+    assert!(script.contains("$ErrorActionPreference = 'Continue'"));
     assert!(script.contains("Dismount-DiskImage"));
+    assert!(script.contains("foreach ($stagedName in @('autounattend.xml', 'console-setup.ps1'))"));
     assert_powershell_syntax_valid(&script);
 }
 
@@ -806,4 +818,410 @@ fn test_preset_save_load_and_password_redaction() {
     // Unsupported schema version is rejected.
     let bad_schema = raw_json.replace("\"schema_version\": 1", "\"schema_version\": 99");
     assert!(deserialize_preset(&bad_schema).is_err());
+}
+
+#[test]
+fn test_unicode_smart_quotes_escaped_and_parse_in_powershell() {
+    let raw = "O'Brien \u{2018}A\u{2019} \u{201A}B\u{201B}";
+    let escaped = escape_ps_single_quoted(raw);
+    assert_eq!(
+        escaped,
+        "O''Brien \u{2018}\u{2018}A\u{2019}\u{2019} \u{201A}\u{201A}B\u{201B}\u{201B}"
+    );
+
+    let cfg = LobotomyConfig {
+        username: "O\u{2019}Brien".to_string(),
+        launcher: ConsoleLauncher::Custom,
+        custom_launcher_path: "C:\\O\u{2018}Brien\u{2019}s Games\\App.exe".to_string(),
+        custom_launcher_args: "--title \u{201A}TV\u{201B} --fullscreen".to_string(),
+        shell_replacement: true,
+        ..Default::default()
+    };
+
+    let ps1 = generate_console_setup_ps1(&cfg).expect("generate PS1 with smart quotes");
+    assert_powershell_syntax_valid(&ps1);
+
+    let flash_ps1 = generate_usb_flash_ps1(
+        &std::path::PathBuf::from("C:\\John Doe\\O\u{2019}Brien\\Win11.iso"),
+        'E',
+        &std::path::PathBuf::from("C:\\John Doe\\Temp\u{2018}1\u{2019}\\staging"),
+        &std::path::PathBuf::from("C:\\John Doe\\Temp\u{2018}1\u{2019}\\progress.log"),
+    );
+    assert_powershell_syntax_valid(&flash_ps1);
+
+    let launcher_cmd = build_usb_flash_launcher_cmd(&std::path::PathBuf::from(
+        "C:\\Users\\John O\u{2019}Brien\\AppData\\Local\\Temp\\lobotomy-flash-1\\flash-usb.ps1",
+    ));
+    assert_powershell_syntax_valid(&launcher_cmd);
+}
+
+#[test]
+fn test_custom_launcher_colon_comma_and_slash_handling() {
+    assert!(!validate_custom_launcher(r"C:\Bad:Dir\app.exe", "").is_empty());
+    assert!(!validate_custom_launcher(r"%LOCALAPPDATA%\Bad:Dir\app.exe", "").is_empty());
+
+    // Commas break Winlogon\Shell multi-shell parsing when shell replacement is enabled.
+    let comma_path_cfg = LobotomyConfig {
+        launcher: ConsoleLauncher::Custom,
+        custom_launcher_path: r"C:\My,Games\app.exe".to_string(),
+        shell_replacement: true,
+        ..Default::default()
+    };
+    assert!(!validate_config(&comma_path_cfg).is_empty());
+
+    let comma_args_cfg = LobotomyConfig {
+        launcher: ConsoleLauncher::Custom,
+        custom_launcher_path: r"C:\Games\app.exe".to_string(),
+        custom_launcher_args: "--modes a,b".to_string(),
+        shell_replacement: true,
+        ..Default::default()
+    };
+    assert!(!validate_config(&comma_args_cfg).is_empty());
+
+    // In Autostart-only mode, HKCU\Run does not split on commas.
+    let autostart_comma_cfg = LobotomyConfig {
+        shell_replacement: false,
+        ..comma_args_cfg
+    };
+    assert!(validate_config(&autostart_comma_cfg).is_empty());
+
+    // Forward slashes in custom launcher paths are normalized to backslashes.
+    let slash_cfg = LobotomyConfig {
+        launcher: ConsoleLauncher::Custom,
+        custom_launcher_path: "D:/Games/BigBox/Shell.EXE".to_string(),
+        shell_replacement: true,
+        ..Default::default()
+    };
+    let ps1 = generate_console_setup_ps1(&slash_cfg).expect("generate PS1");
+    assert!(ps1.contains(r"D:\Games\BigBox\Shell.EXE"));
+    assert!(!ps1.contains("D:/Games/BigBox/Shell.EXE"));
+    assert_powershell_syntax_valid(&ps1);
+}
+
+#[test]
+fn test_ps_setup_hardening_invariants() {
+    let console_cfg = LobotomyConfig::default();
+    let console_ps = generate_console_setup_ps1(&console_cfg).expect("generate default PS1");
+
+    // Debloat caches package queries once and suppresses ms-gamingoverlay popups.
+    assert!(console_ps.contains("$AllInstalledPackages = @(Get-AppxPackage -AllUsers"));
+    assert!(console_ps.contains("$AllProvisionedPackages = @(Get-AppxProvisionedPackage -Online"));
+    assert!(console_ps.contains("UseNexusForGameBarEnabled"));
+    assert!(console_ps.contains("ShowStartupPanel"));
+
+    // Set-RegistryValueSafe uses -ErrorAction Stop and -PassThru for reliable error catching.
+    assert!(console_ps.contains("New-Item -Path $Path -Force -ErrorAction Stop"));
+    assert!(console_ps.contains("New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop"));
+    assert!(console_ps.contains("if (Set-RegistryValueSafe -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String' -PassThru)"));
+
+    // Power plan, lock screen, and USB selective suspend check $LASTEXITCODE before logging success.
+    assert!(console_ps.contains("$dupExit -eq 0"));
+    assert!(console_ps.contains("$standbyExit -eq 0 -and $hibExit -eq 0"));
+    assert!(console_ps.contains("$acExit -eq 0 -and $dcExit -eq 0 -and $actExit -eq 0"));
+    assert!(console_ps.contains("$usbAcExit -eq 0 -and $usbDcExit -eq 0 -and $usbActExit -eq 0"));
+
+    // winget targets the winget source, handles PACKAGE_ALREADY_INSTALLED (-1978335135), and uses -ErrorAction Stop.
+    assert!(console_ps.contains("'--source', 'winget'"));
+    assert!(console_ps.contains("-1978335135"));
+    assert!(console_ps.contains("-Wait -PassThru -NoNewWindow -ErrorAction Stop"));
+
+    // restore-desktop.ps1 and apply-shell.ps1 check Administrator privileges and use -ErrorAction Stop.
+    assert!(console_ps.contains("Please run C:\\LobotomyOS\\restore-desktop.ps1 as Administrator."));
+    assert!(console_ps.contains("Please run C:\\LobotomyOS\\apply-shell.ps1 as Administrator."));
+    assert!(console_ps.contains("Launcher executable was not found on disk. Keeping explorer.exe"));
+
+    // Emergency fallback uses standard interactive user token (-RunLevel Limited) and -ErrorAction Stop.
+    assert!(console_ps.contains("-RunLevel Limited"));
+    assert!(!console_ps.contains("-RunLevel Highest"));
+    assert!(console_ps.contains("Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Trigger $TaskTrigger -Settings $TaskSettings -Principal $TaskPrincipal -Force -ErrorAction Stop"));
+
+    // Console mode shutdown message vs Standard Desktop shutdown message.
+    assert!(console_ps.contains("Rebooting into console mode..."));
+
+    let desktop_cfg = LobotomyConfig {
+        launcher: ConsoleLauncher::Desktop,
+        shell_replacement: false,
+        ..Default::default()
+    };
+    let desktop_ps = generate_console_setup_ps1(&desktop_cfg).expect("generate desktop PS1");
+    assert!(desktop_ps.contains("Rebooting to apply tweaks..."));
+    assert!(!desktop_ps.contains("Rebooting into console mode..."));
+    assert_powershell_syntax_valid(&desktop_ps);
+}
+
+#[test]
+fn test_usb_flash_iso_path_resolution_and_space_quoting() {
+    let rel = std::path::Path::new("relative-win11.iso");
+    let resolved = resolve_iso_path(rel).expect("resolve relative ISO path");
+    assert!(resolved.is_absolute());
+    assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+
+    let cmd = build_usb_flash_launcher_cmd(&std::path::PathBuf::from(
+        r"C:\Users\John Doe\AppData\Local\Temp\lobotomy-flash-1\flash-usb.ps1",
+    ));
+    assert!(cmd.contains("$quotedScript = '\"' + '"));
+    assert_powershell_syntax_valid(&cmd);
+
+    // On Windows, verify the Start-Process quoting strategy actually runs a script inside a
+    // directory containing spaces and an apostrophe.
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+
+        let base = tempdir().expect("tempdir");
+        let tricky_dir = base.path().join("John Doe's Folder");
+        fs::create_dir_all(&tricky_dir).expect("mkdir");
+        let script_path = tricky_dir.join("echo-ok.ps1");
+        fs::write(&script_path, "exit 42\r\n").expect("write ps1");
+
+        let escaped = escape_ps_single_quoted(&script_path.to_string_lossy());
+        let test_cmd = format!(
+            "$quotedScript = '\"' + '{escaped}' + '\"'; \
+             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$quotedScript) -Wait -PassThru -NoNewWindow; \
+             exit $p.ExitCode"
+        );
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &test_cmd,
+            ])
+            .status()
+            .expect("run powershell Start-Process test");
+        assert_eq!(status.code(), Some(42));
+    }
+}
+
+#[test]
+fn test_iso_builder_joliet_limits_and_iso9660_collisions() {
+    // 62 ASCII characters (+ ";1" = 64 UCS-2 characters) is the Joliet maximum.
+    let ok_name = format!("{}.txt", "a".repeat(58));
+    assert_eq!(ok_name.len(), 62);
+    let iso = build_iso_image(
+        "TESTVOL",
+        &[IsoInputFile {
+            name: &ok_name,
+            data: b"ok",
+        }],
+    )
+    .expect("62-char Joliet filename should succeed");
+    assert!(iso.len().is_multiple_of(SECTOR_SIZE));
+
+    // 63 ASCII characters (+ ";1" = 65 UCS-2 characters) must be rejected.
+    let too_long = format!("{}.txt", "a".repeat(59));
+    assert!(matches!(
+        build_iso_image(
+            "TESTVOL",
+            &[IsoInputFile {
+                name: &too_long,
+                data: b"no",
+            }],
+        ),
+        Err(IsoError::InvalidFileName(_))
+    ));
+
+    // Non-BMP characters (surrogate pairs) must be rejected cleanly without panicking.
+    let emoji_name = "🎮".repeat(64);
+    assert!(matches!(
+        build_iso_image(
+            "TESTVOL",
+            &[IsoInputFile {
+                name: &emoji_name,
+                data: b"no",
+            }],
+        ),
+        Err(IsoError::InvalidFileName(_))
+    ));
+
+    // Semicolons, dot entries, and Joliet-disallowed characters are rejected.
+    for bad_name in [
+        ".",
+        "..",
+        "bad;1.txt",
+        "wild*card.txt",
+        "what?.txt",
+        "colon:name.txt",
+    ] {
+        assert!(
+            matches!(
+                build_iso_image(
+                    "TESTVOL",
+                    &[IsoInputFile {
+                        name: bad_name,
+                        data: b"no",
+                    }],
+                ),
+                Err(IsoError::InvalidFileName(_))
+            ),
+            "Expected InvalidFileName for {bad_name:?}"
+        );
+    }
+
+    // Unicode case-insensitive duplicates in Joliet are rejected.
+    assert!(matches!(
+        build_iso_image(
+            "TESTVOL",
+            &[
+                IsoInputFile {
+                    name: "ä.txt",
+                    data: b"1",
+                },
+                IsoInputFile {
+                    name: "Ä.txt",
+                    data: b"2",
+                },
+            ],
+        ),
+        Err(IsoError::DuplicateFileName(_))
+    ));
+
+    // ISO 9660 Level 2 mangling collisions (e.g. '-' vs '_') must be rejected.
+    assert!(matches!(
+        build_iso_image(
+            "TESTVOL",
+            &[
+                IsoInputFile {
+                    name: "a-b.txt",
+                    data: b"1",
+                },
+                IsoInputFile {
+                    name: "a_b.txt",
+                    data: b"2",
+                },
+            ],
+        ),
+        Err(IsoError::DuplicateFileName(_))
+    ));
+}
+
+#[test]
+fn test_first_boot_splash_screen_phases_and_teardown() {
+    let cfg = LobotomyConfig::default();
+    let script = generate_console_setup_ps1(&cfg).expect("generate PS1");
+
+    assert!(script.contains("class LobotomyProgressBar"));
+    assert!(script.contains("class LobotomySplashScreen"));
+    assert!(script.contains("Update-SplashProgress -Percent 3"));
+    assert!(script
+        .contains("Update-SplashProgress -Percent 5 -Phase 'Removing preinstalled bloatware...'"));
+    assert!(script.contains(
+        "Update-SplashProgress -Percent 56 -Phase 'Installing gaming runtimes and launcher...'"
+    ));
+    assert!(script.contains(
+        "Update-SplashProgress -Percent 86 -Phase 'Configuring Playnite Fullscreen shell...'"
+    ));
+    assert!(script
+        .contains("Update-SplashProgress -Percent 100 -Phase 'Rebooting into console mode...'"));
+    assert!(script.contains("Close-SplashScreen"));
+    assert_powershell_syntax_valid(&script);
+}
+
+#[cfg(windows)]
+#[test]
+fn test_embedded_splash_screen_csharp_compile_and_behavior() {
+    use std::process::Command;
+
+    let cfg = LobotomyConfig::default();
+    let script = generate_console_setup_ps1(&cfg).expect("generate PS1");
+
+    let start_marker = "$splashCsharpCode = @'\n";
+    let end_marker = "\n'@\n\nif ([Environment]::UserInteractive)";
+
+    let csharp_code = script
+        .split_once(start_marker)
+        .expect("splash C# start marker")
+        .1
+        .split_once(end_marker)
+        .expect("splash C# end marker")
+        .0;
+
+    let compile_script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms\n\
+         Add-Type -AssemblyName System.Drawing\n\
+         $code = @'\n\
+         {csharp_code}\n\
+         '@\n\
+         Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms, System.Drawing\n\
+         $bar = New-Object LobotomyProgressBar\n\
+         $bar.Percent = -10\n\
+         if ($bar.Percent -ne 0) {{ throw 'Expected clamp to 0' }}\n\
+         $bar.Percent = 150\n\
+         if ($bar.Percent -ne 100) {{ throw 'Expected clamp to 100' }}\n\
+         $bar.Percent = 42\n\
+         if ($bar.Percent -ne 42) {{ throw 'Expected 42' }}\n\
+         $bar.Dispose()\n\
+         $splash = New-Object LobotomySplashScreen('Console', 'Playnite Fullscreen')\n\
+         $splash.UpdateProgress(55, 'Installing Playnite...', 'Downloading via winget...')\n\
+         $splash.UpdateDetail('Installed Playnite successfully.')\n\
+         $splash.Dispose()\n\
+         Write-Output 'SPLASH_COMPILE_AND_BEHAVIOR_OK'\n"
+    );
+
+    let dir = tempdir().expect("tempdir");
+    let ps_path = dir.path().join("splash_compile_check.ps1");
+    let mut bytes = Vec::from(UTF8_BOM);
+    bytes.extend_from_slice(compile_script.as_bytes());
+    fs::write(&ps_path, bytes).expect("write splash compile check");
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ps_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run powershell splash C# compile test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Splash C# compile/behavior test failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(stdout.contains("SPLASH_COMPILE_AND_BEHAVIOR_OK"));
+}
+
+#[test]
+fn test_pt_br_uses_abnt2_input_locale() {
+    assert_eq!(
+        WindowsLanguage::PtBr.default_input_locale(),
+        "0416:00010416"
+    );
+    assert_eq!(
+        KeyboardLayout::PortugueseBr.input_locale(WindowsLanguage::EnUs),
+        "0416:00010416"
+    );
+}
+
+#[test]
+fn test_usb_flash_progress_log_draining_preserves_partial_lines() {
+    let mut bytes_read = 0usize;
+
+    // First poll sees one complete line and one partial line without a trailing newline.
+    let partial = "\u{feff}[PROGRESS:10] Mounting ISO...\r\n[LOG] Verifying disk";
+    let (updates1, res1) = drain_progress_log_content(partial, &mut bytes_read, false);
+    assert_eq!(updates1.len(), 1);
+    assert!(matches!(
+        &updates1[0],
+        FlashUpdate::Progress { percent: 10, message } if message == "Mounting ISO..."
+    ));
+    assert!(res1.is_none());
+
+    // Second poll sees the partial line finished plus a final result line.
+    let completed =
+        "\u{feff}[PROGRESS:10] Mounting ISO...\r\n[LOG] Verifying disk #2\r\n[RESULT:OK] E:\\";
+    let (updates2, res2) = drain_progress_log_content(completed, &mut bytes_read, false);
+    assert_eq!(updates2.len(), 1);
+    assert!(matches!(&updates2[0], FlashUpdate::Log(m) if m == "Verifying disk #2"));
+    assert!(res2.is_none());
+
+    // Final flush after process exit consumes the non-newline-terminated RESULT line.
+    let (updates3, res3) = drain_progress_log_content(completed, &mut bytes_read, true);
+    assert!(updates3.is_empty());
+    assert_eq!(res3, Some(Ok(r"E:\".to_string())));
 }

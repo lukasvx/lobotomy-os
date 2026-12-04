@@ -271,17 +271,33 @@ pub fn build_iso_image(volume_id: &str, files: &[IsoInputFile<'_>]) -> Result<Ve
         return Err(IsoError::NoFiles);
     }
 
-    // Validate filenames and uniqueness (case-insensitive for Windows/ISO compatibility).
+    // Validate filenames and uniqueness (both case-insensitive Joliet names and mangled ISO 9660 names).
+    // Joliet Level 3 uses UCS-2 (BMP-only, 2 bytes/char) with a 64-character identifier limit
+    // including the ";1" version suffix (at most 62 UCS-2 characters before ";1").
     let mut seen_lower = std::collections::HashSet::new();
+    let mut seen_iso9660 = std::collections::HashSet::new();
     for f in files {
         if f.name.is_empty()
+            || f.name == "."
+            || f.name == ".."
             || f.name.contains('/')
             || f.name.contains('\\')
-            || f.name.chars().count() > 64
+            || f.name.contains(';')
+            || f.name.contains('*')
+            || f.name.contains('?')
+            || f.name.contains(':')
+            || f.name
+                .chars()
+                .any(|c| c.is_control() || (c as u32) > 0xFFFF)
+            || f.name.encode_utf16().count() > 62
         {
             return Err(IsoError::InvalidFileName(f.name.to_string()));
         }
-        if !seen_lower.insert(f.name.to_ascii_lowercase()) {
+        if !seen_lower.insert(f.name.to_lowercase()) {
+            return Err(IsoError::DuplicateFileName(f.name.to_string()));
+        }
+        let iso_id = make_iso9660_identifier(f.name);
+        if !seen_iso9660.insert(iso_id) {
             return Err(IsoError::DuplicateFileName(f.name.to_string()));
         }
         if u32::try_from(f.data.len()).is_err() {
@@ -362,7 +378,9 @@ pub fn build_iso_image(volume_id: &str, files: &[IsoInputFile<'_>]) -> Result<Ve
     let mut file_lbas = vec![0u32; files.len()];
     for (idx, f) in files.iter().enumerate() {
         file_lbas[idx] = next_lba;
-        next_lba += sectors_for_bytes(f.data.len());
+        next_lba = next_lba
+            .checked_add(sectors_for_bytes(f.data.len()))
+            .ok_or_else(|| IsoError::FileTooLarge(f.name.to_string()))?;
     }
     let total_sectors = next_lba;
 

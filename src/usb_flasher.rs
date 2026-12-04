@@ -65,10 +65,47 @@ pub enum UsbFlashError {
 }
 
 fn contains_control_char(s: &str) -> bool {
-    s.chars().any(|c| {
-        let code = c as u32;
-        code <= 0x1F || code == 0x7F
-    })
+    s.chars().any(char::is_control)
+}
+
+/// Resolve an ISO file path into a clean absolute path suitable for `Mount-DiskImage`.
+///
+/// Relative paths are resolved against the current working directory (so the UAC-elevated
+/// PowerShell worker running in `C:\Windows\System32` still finds the ISO), and any Windows
+/// `\\?\` verbatim prefix is stripped because `Mount-DiskImage` rejects verbatim paths.
+pub fn resolve_iso_path(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let raw = abs.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        Ok(PathBuf::from(format!(r"\\{unc}")))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(stripped))
+    } else {
+        Ok(abs)
+    }
+}
+
+/// Build the PowerShell `-Command` payload that launches `flash-usb.ps1` (with UAC elevation
+/// when not already running as Administrator), properly quoting paths that contain spaces or
+/// single-quote characters.
+pub fn build_usb_flash_launcher_cmd(flash_script_path: &Path) -> String {
+    let escaped_script = escape_ps_single_quoted(&flash_script_path.to_string_lossy());
+    format!(
+        "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+         if ($isAdmin) {{ \
+           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{escaped_script}'; \
+           exit $LASTEXITCODE \
+         }} else {{ \
+           try {{ \
+             $quotedScript = '\"' + '{escaped_script}' + '\"'; \
+             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$quotedScript) -Verb RunAs -Wait -PassThru; \
+             exit $p.ExitCode \
+           }} catch {{ \
+             Write-Error $_.Exception.Message; \
+             exit 1223 \
+           }} \
+         }}"
+    )
 }
 
 /// Extract a drive letter (`'A'..='Z'`) from a Windows drive root path such as `E:\`.
@@ -303,9 +340,16 @@ try {{
 
         Write-FlashStatus 72 'Splitting install.wim into FAT32-compatible .swm chunks via DISM...'
         $swmTarget = Join-Path $usbRoot 'sources\install.swm'
-        $dismOut = & dism.exe /Split-Image "/ImageFile:$wimPath" "/SWMFile:$swmTarget" /FileSize:3800 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {{
-            throw "DISM /Split-Image failed (ExitCode=$LASTEXITCODE): $dismOut"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {{
+            $dismOut = & dism.exe /Split-Image "/ImageFile:$wimPath" "/SWMFile:$swmTarget" /FileSize:3800 2>&1 | Out-String
+            $dismExit = $LASTEXITCODE
+        }} finally {{
+            $ErrorActionPreference = $prevEap
+        }}
+        if ($dismExit -ne 0) {{
+            throw "DISM /Split-Image failed (ExitCode=$dismExit): $dismOut"
         }}
         Write-FlashLog 'Successfully split install.wim into FAT32-compatible install.swm files.'
     }} else {{
@@ -340,9 +384,69 @@ try {{
         }} catch {{
         }}
     }}
+    foreach ($stagedName in @('autounattend.xml', 'console-setup.ps1')) {{
+        try {{
+            $stagedFile = Join-Path $StagingDir $stagedName
+            if (Test-Path -LiteralPath $stagedFile) {{
+                Remove-Item -LiteralPath $stagedFile -Force -ErrorAction SilentlyContinue
+            }}
+        }} catch {{
+        }}
+    }}
 }}
 "#
     )
+}
+
+/// Parse newly completed lines from a USB flash `progress.log` starting at `*bytes_read`.
+///
+/// Unless `flush_partial` is `true`, only newline-terminated lines are consumed so a line
+/// read mid-write is never prematurely skipped on the next poll.
+pub fn drain_progress_log_content(
+    content: &str,
+    bytes_read: &mut usize,
+    flush_partial: bool,
+) -> (Vec<FlashUpdate>, Option<Result<String, String>>) {
+    let mut updates = Vec::new();
+    let mut final_result = None;
+
+    if *bytes_read >= content.len() || !content.is_char_boundary(*bytes_read) {
+        return (updates, final_result);
+    }
+
+    let unread = &content[*bytes_read..];
+    let chunk = if flush_partial {
+        *bytes_read = content.len();
+        unread
+    } else if let Some(last_nl) = unread.rfind('\n') {
+        let end = last_nl + 1;
+        *bytes_read += end;
+        &unread[..end]
+    } else {
+        return (updates, final_result);
+    };
+
+    for line in chunk.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if let Some(rest) = trimmed.strip_prefix("[PROGRESS:") {
+            if let Some((pct_str, msg)) = rest.split_once("] ") {
+                if let Ok(percent) = pct_str.parse::<u8>() {
+                    updates.push(FlashUpdate::Progress {
+                        percent,
+                        message: msg.to_string(),
+                    });
+                }
+            }
+        } else if let Some(msg) = trimmed.strip_prefix("[LOG] ") {
+            updates.push(FlashUpdate::Log(msg.to_string()));
+        } else if let Some(ok_root) = trimmed.strip_prefix("[RESULT:OK] ") {
+            final_result = Some(Ok(ok_root.to_string()));
+        } else if let Some(err_msg) = trimmed.strip_prefix("[RESULT:ERROR] ") {
+            final_result = Some(Err(err_msg.to_string()));
+        }
+    }
+
+    (updates, final_result)
 }
 
 /// Start flashing an official Windows 11 ISO + LobotomyOS kit onto a USB drive in a background thread.
@@ -353,10 +457,14 @@ pub fn start_usb_flash_job(
     req: UsbFlashRequest,
     on_update_wake: Option<Box<dyn Fn() + Send + 'static>>,
 ) -> Result<mpsc::Receiver<FlashUpdate>, UsbFlashError> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     validate_flash_request(&req)?;
+    let resolved_iso_path = resolve_iso_path(&req.iso_path)?;
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -370,21 +478,29 @@ pub fn start_usb_flash_job(
     let progress_log_path = staging_dir.join("progress.log");
     let flash_script_path = staging_dir.join("flash-usb.ps1");
 
-    fs::write(&xml_path, encode_autounattend_bytes(&req.xml_content))?;
-    fs::write(&ps_path, encode_console_setup_bytes(&req.ps_content))?;
-    fs::write(&progress_log_path, b"")?;
+    let stage_result: std::io::Result<()> = (|| {
+        fs::write(&xml_path, encode_autounattend_bytes(&req.xml_content))?;
+        fs::write(&ps_path, encode_console_setup_bytes(&req.ps_content))?;
+        fs::write(&progress_log_path, b"")?;
 
-    let flash_script = generate_usb_flash_ps1(
-        &req.iso_path,
-        req.target_drive_letter,
-        &staging_dir,
-        &progress_log_path,
-    );
-    let normalized = normalize_crlf(&flash_script);
-    let mut script_bytes = Vec::with_capacity(UTF8_BOM.len() + normalized.len());
-    script_bytes.extend_from_slice(UTF8_BOM);
-    script_bytes.extend_from_slice(normalized.as_bytes());
-    fs::write(&flash_script_path, script_bytes)?;
+        let flash_script = generate_usb_flash_ps1(
+            &resolved_iso_path,
+            req.target_drive_letter,
+            &staging_dir,
+            &progress_log_path,
+        );
+        let normalized = normalize_crlf(&flash_script);
+        let mut script_bytes = Vec::with_capacity(UTF8_BOM.len() + normalized.len());
+        script_bytes.extend_from_slice(UTF8_BOM);
+        script_bytes.extend_from_slice(normalized.as_bytes());
+        fs::write(&flash_script_path, script_bytes)?;
+        Ok(())
+    })();
+
+    if let Err(err) = stage_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(UsbFlashError::Io(err));
+    }
 
     let (tx, rx) = mpsc::channel();
 
@@ -401,24 +517,10 @@ pub fn start_usb_flash_job(
         });
         notify();
 
-        let escaped_script = escape_ps_single_quoted(&flash_script_path.to_string_lossy());
-        let launcher_cmd = format!(
-            "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-             if ($isAdmin) {{ \
-               & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{escaped_script}'; \
-               exit $LASTEXITCODE \
-             }} else {{ \
-               try {{ \
-                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{escaped_script}') -Verb RunAs -Wait -PassThru; \
-                 exit $p.ExitCode \
-               }} catch {{ \
-                 Write-Error $_.Exception.Message; \
-                 exit 1223 \
-               }} \
-             }}"
-        );
+        let launcher_cmd = build_usb_flash_launcher_cmd(&flash_script_path);
 
         let mut child = match Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-WindowStyle",
@@ -441,40 +543,27 @@ pub fn start_usb_flash_job(
             }
         };
 
-        let mut lines_read = 0usize;
+        let mut bytes_read = 0usize;
         let mut final_result: Option<Result<String, String>> = None;
 
-        let drain_log =
-            |lines_read: &mut usize, final_result: &mut Option<Result<String, String>>| {
-                if let Ok(content) = fs::read_to_string(&progress_log_path) {
-                    let all_lines: Vec<&str> = content.lines().collect();
-                    for line in all_lines.iter().skip(*lines_read) {
-                        let trimmed = line.trim().trim_start_matches('\u{feff}');
-                        if let Some(rest) = trimmed.strip_prefix("[PROGRESS:") {
-                            if let Some((pct_str, msg)) = rest.split_once("] ") {
-                                if let Ok(percent) = pct_str.parse::<u8>() {
-                                    let _ = tx.send(FlashUpdate::Progress {
-                                        percent,
-                                        message: msg.to_string(),
-                                    });
-                                    notify();
-                                }
-                            }
-                        } else if let Some(msg) = trimmed.strip_prefix("[LOG] ") {
-                            let _ = tx.send(FlashUpdate::Log(msg.to_string()));
-                            notify();
-                        } else if let Some(ok_root) = trimmed.strip_prefix("[RESULT:OK] ") {
-                            *final_result = Some(Ok(ok_root.to_string()));
-                        } else if let Some(err_msg) = trimmed.strip_prefix("[RESULT:ERROR] ") {
-                            *final_result = Some(Err(err_msg.to_string()));
-                        }
-                    }
-                    *lines_read = all_lines.len();
+        let drain_log = |bytes_read: &mut usize,
+                         final_result: &mut Option<Result<String, String>>,
+                         flush_partial: bool| {
+            if let Ok(content) = fs::read_to_string(&progress_log_path) {
+                let (updates, result) =
+                    drain_progress_log_content(&content, bytes_read, flush_partial);
+                for update in updates {
+                    let _ = tx.send(update);
+                    notify();
                 }
-            };
+                if result.is_some() {
+                    *final_result = result;
+                }
+            }
+        };
 
         let exit_status = loop {
-            drain_log(&mut lines_read, &mut final_result);
+            drain_log(&mut bytes_read, &mut final_result, false);
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => std::thread::sleep(Duration::from_millis(250)),
@@ -483,7 +572,7 @@ pub fn start_usb_flash_job(
         };
 
         // Drain any final lines written right before exit.
-        drain_log(&mut lines_read, &mut final_result);
+        drain_log(&mut bytes_read, &mut final_result, true);
         let _ = fs::remove_dir_all(&staging_dir);
 
         let outcome = match final_result {
@@ -493,7 +582,10 @@ pub fn start_usb_flash_job(
                     "Administrator permission (UAC) was cancelled. USB drive was not modified."
                         .to_string(),
                 ),
-                Ok(status) if status.success() => Ok(format!("{}:\\", req.target_drive_letter)),
+                Ok(status) if status.success() => Err(
+                    "USB flasher exited without confirming completion. Please check the USB drive and try again."
+                        .to_string(),
+                ),
                 Ok(status) => Err(format!(
                     "USB flasher exited unexpectedly (code {:?}).",
                     status.code()

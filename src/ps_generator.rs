@@ -1,11 +1,11 @@
 //! Windows 11 `console-setup.ps1` PowerShell script generator for LobotomyOS.
 //!
 //! Generates a self-contained, heavily logged Windows PowerShell 5.1 first-boot
-//! script that safely debloats Windows 11, installs gaming runtimes and the
-//! selected console launcher via `winget`, applies gaming/telemetry tweaks,
-//! optionally replaces the Winlogon shell (only after verifying the launcher
-//! executable exists on disk), and installs the `Ctrl+Alt+Shift+E` emergency
-//! fallback hotkey listener.
+//! script with a lightweight fullscreen dark-mode WinForms progress screen that
+//! safely debloats Windows 11, installs gaming runtimes and the selected console
+//! launcher via `winget`, applies gaming/telemetry tweaks, optionally replaces
+//! the Winlogon shell (only after verifying the launcher executable exists on
+//! disk), and installs the `Ctrl+Alt+Shift+E` emergency fallback hotkey listener.
 
 use crate::config::{validate_config, ConsoleLauncher, LobotomyConfig};
 use thiserror::Error;
@@ -85,10 +85,21 @@ pub enum PsGenError {
 
 /// Escape a string for safe inclusion inside PowerShell single quotes (`'...'`).
 ///
-/// In PowerShell, single-quoted strings treat all characters literally except
-/// for single quotes themselves, which are escaped by doubling (`''`).
+/// In Windows PowerShell 5.1, single-quoted strings treat ASCII `'` and the four
+/// Unicode curly/smart single quotes (`‘`, `’`, `‚`, `‛`) as single-quote
+/// delimiters; doubling each preserves the exact character safely.
 pub fn escape_ps_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn ps_string_array(items: &[&str], indent: &str) -> String {
@@ -127,9 +138,36 @@ $LobotomyDir = 'C:\LobotomyOS'
 $LogFile = Join-Path $LobotomyDir 'setup.log'
 $ConfiguredUser = '{safe_user}'
 $ConfiguredLauncher = '{safe_launcher}'
+$script:SplashScreen = $null
 
 if (-not (Test-Path -LiteralPath $LobotomyDir)) {{
     New-Item -Path $LobotomyDir -ItemType Directory -Force | Out-Null
+}}
+
+function Update-SplashProgress {{
+    param(
+        [Parameter(Mandatory = $true)][int]$Percent,
+        [Parameter(Mandatory = $true)][string]$Phase,
+        [string]$Detail = ''
+    )
+    if ($script:SplashScreen) {{
+        try {{
+            $script:SplashScreen.UpdateProgress($Percent, $Phase, $Detail)
+        }} catch {{
+            # Best-effort UI update
+        }}
+    }}
+}}
+
+function Close-SplashScreen {{
+    if ($script:SplashScreen) {{
+        try {{
+            $script:SplashScreen.Dispose()
+        }} catch {{
+            # Best-effort UI teardown
+        }}
+        $script:SplashScreen = $null
+    }}
 }}
 
 function Write-Log {{
@@ -144,6 +182,13 @@ function Write-Log {{
     }} catch {{
         # Ignore transient file-lock errors while logging
     }}
+    if ($script:SplashScreen -and ($Message -notmatch '^=+$')) {{
+        try {{
+            $script:SplashScreen.UpdateDetail($Message)
+        }} catch {{
+            # Ignore UI update failures
+        }}
+    }}
     switch ($Level) {{
         'ERROR'   {{ Write-Host $entry -ForegroundColor Red }}
         'WARN'    {{ Write-Host $entry -ForegroundColor Yellow }}
@@ -157,16 +202,19 @@ function Set-RegistryValueSafe {{
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)]$Value,
-        [ValidateSet('String', 'ExpandString', 'DWord', 'QWord')][string]$Type = 'DWord'
+        [ValidateSet('String', 'ExpandString', 'DWord', 'QWord')][string]$Type = 'DWord',
+        [switch]$PassThru
     )
     try {{
         if (-not (Test-Path -LiteralPath $Path)) {{
-            New-Item -Path $Path -Force | Out-Null
+            New-Item -Path $Path -Force -ErrorAction Stop | Out-Null
         }}
-        New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+        New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
         Write-Log "Registry set: $Path\$Name = $Value ($Type)"
+        if ($PassThru) {{ return $true }}
     }} catch {{
         Write-Log "Failed to set registry $Path\$Name : $($_.Exception.Message)" 'ERROR'
+        if ($PassThru) {{ return $false }}
     }}
 }}
 
@@ -187,6 +235,416 @@ if (-not $isAdmin) {{
     )
 }
 
+fn render_splash_section() -> &'static str {
+    r##"
+# ---------------------------------------------------------------------------
+# First-Boot Dark-Mode Fullscreen Progress Screen (WinForms on dedicated STA thread)
+# ---------------------------------------------------------------------------
+$splashCsharpCode = @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class LobotomyProgressBar : Control {
+    private int _percent;
+    private float _shimmerOffset;
+
+    public LobotomyProgressBar() {
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint
+            | ControlStyles.UserPaint
+            | ControlStyles.OptimizedDoubleBuffer
+            | ControlStyles.ResizeRedraw,
+            true
+        );
+        BackColor = Color.FromArgb(13, 17, 23);
+    }
+
+    public int Percent {
+        get { return _percent; }
+        set {
+            int clamped = value < 0 ? 0 : (value > 100 ? 100 : value);
+            if (_percent != clamped) {
+                _percent = clamped;
+                Invalidate();
+            }
+        }
+    }
+
+    public void AdvanceShimmer() {
+        _shimmerOffset += 0.035f;
+        if (_shimmerOffset > 1.35f) {
+            _shimmerOffset = -0.35f;
+        }
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        Rectangle bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+        using (SolidBrush trackBrush = new SolidBrush(Color.FromArgb(13, 17, 23))) {
+            g.FillRectangle(trackBrush, bounds);
+        }
+
+        int fillWidth = (int)Math.Round((Width - 2) * (_percent / 100.0));
+        if (fillWidth > 0) {
+            Rectangle fillRect = new Rectangle(1, 1, fillWidth, Math.Max(1, Height - 2));
+            using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(46, 160, 156))) {
+                g.FillRectangle(fillBrush, fillRect);
+            }
+
+            if (_percent > 0 && _percent < 100 && fillWidth > 24) {
+                int shimmerWidth = Math.Max(48, fillWidth / 3);
+                int shimmerX = (int)(_shimmerOffset * (fillWidth + shimmerWidth)) - shimmerWidth;
+                Rectangle shimmerRect = new Rectangle(fillRect.X + shimmerX, fillRect.Y, shimmerWidth, fillRect.Height);
+                Rectangle clipped = Rectangle.Intersect(fillRect, shimmerRect);
+                if (clipped.Width > 0 && clipped.Height > 0) {
+                    using (LinearGradientBrush shimmer = new LinearGradientBrush(
+                        shimmerRect,
+                        Color.FromArgb(0, 255, 255, 255),
+                        Color.FromArgb(0, 255, 255, 255),
+                        LinearGradientMode.Horizontal)) {
+                        ColorBlend blend = new ColorBlend();
+                        blend.Positions = new float[] { 0.0f, 0.5f, 1.0f };
+                        blend.Colors = new Color[] {
+                            Color.FromArgb(0, 255, 255, 255),
+                            Color.FromArgb(55, 230, 255, 252),
+                            Color.FromArgb(0, 255, 255, 255)
+                        };
+                        shimmer.InterpolationColors = blend;
+                        g.FillRectangle(shimmer, clipped);
+                    }
+                }
+            }
+        }
+
+        using (Pen borderPen = new Pen(Color.FromArgb(48, 54, 61), 1.0f)) {
+            g.DrawRectangle(borderPen, bounds);
+        }
+    }
+}
+
+public sealed class LobotomySplashScreen : IDisposable {
+    private readonly string _targetUser;
+    private readonly string _targetLauncher;
+    private readonly object _sync = new object();
+    private readonly ManualResetEvent _readyEvent = new ManualResetEvent(false);
+
+    private Thread _uiThread;
+    private Form _form;
+    private Panel _card;
+    private Label _phaseLabel;
+    private Label _percentLabel;
+    private LobotomyProgressBar _progressBar;
+    private Label _detailLabel;
+    private System.Windows.Forms.Timer _animTimer;
+
+    private int _percent = 2;
+    private string _phase = "Initializing LobotomyOS setup...";
+    private string _detail = "Preparing first-boot console environment...";
+    private volatile bool _isOpen;
+    private volatile bool _disposed;
+    private bool _readyDisposed;
+
+    public LobotomySplashScreen(string targetUser, string targetLauncher) {
+        _targetUser = targetUser ?? "";
+        _targetLauncher = targetLauncher ?? "";
+    }
+
+    private void SignalReady() {
+        lock (_sync) {
+            if (!_readyDisposed) {
+                try {
+                    _readyEvent.Set();
+                } catch {
+                    // Ignore disposal race
+                }
+            }
+        }
+    }
+
+    public bool IsOpen {
+        get { return _isOpen && !_disposed; }
+    }
+
+    public void Start() {
+        if (_disposed || _uiThread != null) {
+            return;
+        }
+        _uiThread = new Thread(RunUiLoop);
+        _uiThread.IsBackground = true;
+        _uiThread.SetApartmentState(ApartmentState.STA);
+        _uiThread.Start();
+        _readyEvent.WaitOne(3000);
+    }
+
+    public void UpdateProgress(int percent, string phaseTitle, string detailText) {
+        if (_disposed) {
+            return;
+        }
+        int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+        lock (_sync) {
+            _percent = clamped;
+            if (!string.IsNullOrEmpty(phaseTitle)) {
+                _phase = phaseTitle;
+            }
+            if (!string.IsNullOrEmpty(detailText)) {
+                _detail = detailText;
+            }
+        }
+        PostRefresh();
+    }
+
+    public void UpdateDetail(string detailText) {
+        if (_disposed || string.IsNullOrEmpty(detailText)) {
+            return;
+        }
+        lock (_sync) {
+            _detail = detailText;
+        }
+        PostRefresh();
+    }
+
+    private void PostRefresh() {
+        Form f = _form;
+        if (f == null || f.IsDisposed || !f.IsHandleCreated) {
+            return;
+        }
+        try {
+            f.BeginInvoke((MethodInvoker)ApplyStateToControls);
+        } catch {
+            // Form closing or handle unavailable
+        }
+    }
+
+    private void ApplyStateToControls() {
+        if (_form == null || _form.IsDisposed) {
+            return;
+        }
+        int pct;
+        string phase;
+        string detail;
+        lock (_sync) {
+            pct = _percent;
+            phase = _phase;
+            detail = _detail;
+        }
+        _phaseLabel.Text = phase;
+        _percentLabel.Text = pct.ToString() + "%";
+        _progressBar.Percent = pct;
+        _detailLabel.Text = detail;
+    }
+
+    private void LayoutCard() {
+        if (_form == null || _card == null || _form.IsDisposed) {
+            return;
+        }
+        int cardW = Math.Min(680, Math.Max(420, _form.ClientSize.Width - 64));
+        int cardH = 264;
+        _card.Size = new Size(cardW, cardH);
+        _card.Location = new Point(
+            Math.Max(16, (_form.ClientSize.Width - cardW) / 2),
+            Math.Max(16, (_form.ClientSize.Height - cardH) / 2)
+        );
+
+        int pad = 32;
+        int innerW = cardW - (pad * 2);
+        int pctW = 64;
+        _phaseLabel.SetBounds(pad, 108, Math.Max(120, innerW - pctW - 8), 28);
+        _percentLabel.SetBounds(pad + innerW - pctW, 108, pctW, 28);
+        _progressBar.SetBounds(pad, 146, innerW, 18);
+        _detailLabel.SetBounds(pad, 178, innerW, 24);
+    }
+
+    private void RunUiLoop() {
+        try {
+            Form form = new Form();
+            form.Text = "LobotomyOS Setup";
+            form.FormBorderStyle = FormBorderStyle.None;
+            form.StartPosition = FormStartPosition.Manual;
+            form.Bounds = Screen.PrimaryScreen.Bounds;
+            form.WindowState = FormWindowState.Maximized;
+            form.BackColor = Color.FromArgb(14, 17, 22);
+            form.TopMost = true;
+            form.ShowInTaskbar = false;
+            form.KeyPreview = true;
+
+            Panel card = new Panel();
+            card.BackColor = Color.FromArgb(22, 27, 34);
+            card.Paint += delegate(object s, PaintEventArgs e) {
+                using (Pen border = new Pen(Color.FromArgb(38, 44, 54), 1.0f)) {
+                    e.Graphics.DrawRectangle(border, 0, 0, card.Width - 1, card.Height - 1);
+                }
+            };
+
+            Label brand = new Label();
+            brand.Text = "LOBOTOMYOS";
+            brand.Font = new Font("Segoe UI", 22.0f, FontStyle.Bold);
+            brand.ForeColor = Color.FromArgb(230, 237, 243);
+            brand.AutoSize = true;
+            brand.Location = new Point(32, 26);
+
+            Label subtitle = new Label();
+            subtitle.Text = "FIRST-BOOT CONSOLE SETUP";
+            subtitle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            subtitle.ForeColor = Color.FromArgb(46, 160, 156);
+            subtitle.AutoSize = true;
+            subtitle.Location = new Point(34, 68);
+
+            Label phaseLabel = new Label();
+            phaseLabel.Font = new Font("Segoe UI", 12.0f, FontStyle.Bold);
+            phaseLabel.ForeColor = Color.FromArgb(230, 237, 243);
+            phaseLabel.AutoEllipsis = true;
+            phaseLabel.TextAlign = ContentAlignment.MiddleLeft;
+
+            Label percentLabel = new Label();
+            percentLabel.Font = new Font("Segoe UI", 12.0f, FontStyle.Bold);
+            percentLabel.ForeColor = Color.FromArgb(46, 160, 156);
+            percentLabel.TextAlign = ContentAlignment.MiddleRight;
+
+            LobotomyProgressBar bar = new LobotomyProgressBar();
+
+            Label detailLabel = new Label();
+            detailLabel.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            detailLabel.ForeColor = Color.FromArgb(139, 148, 158);
+            detailLabel.AutoEllipsis = true;
+            detailLabel.TextAlign = ContentAlignment.MiddleLeft;
+
+            Label footerLabel = new Label();
+            footerLabel.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            footerLabel.ForeColor = Color.FromArgb(110, 118, 129);
+            footerLabel.AutoEllipsis = true;
+            footerLabel.Dock = DockStyle.Bottom;
+            footerLabel.Height = 32;
+            footerLabel.Padding = new Padding(32, 0, 32, 12);
+            footerLabel.TextAlign = ContentAlignment.BottomLeft;
+            footerLabel.Text = "User: " + _targetUser + "   |   Launcher: " + _targetLauncher + "   |   Log: C:\\LobotomyOS\\setup.log   |   Esc to hide";
+
+            card.Controls.Add(brand);
+            card.Controls.Add(subtitle);
+            card.Controls.Add(phaseLabel);
+            card.Controls.Add(percentLabel);
+            card.Controls.Add(bar);
+            card.Controls.Add(detailLabel);
+            card.Controls.Add(footerLabel);
+            form.Controls.Add(card);
+
+            _form = form;
+            _card = card;
+            _phaseLabel = phaseLabel;
+            _percentLabel = percentLabel;
+            _progressBar = bar;
+            _detailLabel = detailLabel;
+
+            form.KeyDown += delegate(object s, KeyEventArgs e) {
+                if (e.KeyCode == Keys.Escape) {
+                    form.Close();
+                }
+            };
+            form.SizeChanged += delegate(object s, EventArgs e) {
+                LayoutCard();
+            };
+
+            System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+            timer.Interval = 50;
+            timer.Tick += delegate(object s, EventArgs e) {
+                if (_progressBar != null && !_progressBar.IsDisposed && _progressBar.Percent > 0 && _progressBar.Percent < 100) {
+                    _progressBar.AdvanceShimmer();
+                }
+            };
+            _animTimer = timer;
+
+            form.Shown += delegate(object s, EventArgs e) {
+                if (_disposed) {
+                    SignalReady();
+                    form.Close();
+                    return;
+                }
+                LayoutCard();
+                ApplyStateToControls();
+                _isOpen = true;
+                timer.Start();
+                SignalReady();
+            };
+            form.FormClosed += delegate(object s, FormClosedEventArgs e) {
+                _isOpen = false;
+                try {
+                    timer.Stop();
+                    timer.Dispose();
+                } catch {
+                    // Best-effort timer cleanup
+                }
+            };
+
+            if (_disposed) {
+                form.Dispose();
+                SignalReady();
+                return;
+            }
+
+            Application.Run(form);
+        } catch {
+            _isOpen = false;
+            SignalReady();
+        }
+    }
+
+    public void Dispose() {
+        if (_disposed) {
+            return;
+        }
+        _disposed = true;
+        Form f = _form;
+        if (f != null && !f.IsDisposed && f.IsHandleCreated) {
+            try {
+                f.BeginInvoke((MethodInvoker)delegate {
+                    if (!f.IsDisposed) {
+                        f.Close();
+                    }
+                });
+            } catch {
+                // Best-effort close
+            }
+        }
+        if (_uiThread != null && _uiThread.IsAlive) {
+            _uiThread.Join(2000);
+        }
+        lock (_sync) {
+            if (!_readyDisposed) {
+                _readyDisposed = true;
+                try {
+                    _readyEvent.Dispose();
+                } catch {
+                    // Ignore cleanup errors
+                }
+            }
+        }
+    }
+}
+'@
+
+if ([Environment]::UserInteractive) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -TypeDefinition $splashCsharpCode -ReferencedAssemblies System.Windows.Forms, System.Drawing
+        $script:SplashScreen = New-Object LobotomySplashScreen($ConfiguredUser, $ConfiguredLauncher)
+        $script:SplashScreen.Start()
+        Update-SplashProgress -Percent 3 -Phase 'Starting LobotomyOS console setup...' -Detail 'Logging all actions to C:\LobotomyOS\setup.log'
+    } catch {
+        Write-Log "Fullscreen progress screen unavailable; continuing in console mode: $($_.Exception.Message)" 'WARN'
+        $script:SplashScreen = $null
+    }
+}
+
+try {
+"##
+}
+
 fn render_debloat_section() -> String {
     let protected_array = ps_string_array(PROTECTED_APPX_NAMES, "    ");
     let bloat_array = ps_string_array(BLOATWARE_APPX_PATTERNS, "    ");
@@ -197,6 +655,7 @@ fn render_debloat_section() -> String {
 # Phase: Remove Preinstalled Bloatware (Preserving Store, Xbox Core, Anti-Cheat)
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Removing preinstalled bloatware Appx packages...'
+Update-SplashProgress -Percent 5 -Phase 'Removing preinstalled bloatware...' -Detail 'Scanning installed and provisioned Windows apps...'
 
 $ProtectedPackages = {protected_array}
 
@@ -212,39 +671,70 @@ function Test-IsProtectedPackage {{
     return $false
 }}
 
-foreach ($target in $BloatwareTargets) {{
-    try {{
-        $installed = Get-AppxPackage -AllUsers | Where-Object {{ $_.Name -like "*$target*" }}
-        foreach ($pkg in $installed) {{
-            if (Test-IsProtectedPackage -PackageName $pkg.Name) {{
-                Write-Log "Skipping protected package: $($pkg.Name)" 'WARN'
-                continue
-            }}
-            try {{
-                Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
-                Write-Log "Removed installed Appx package: $($pkg.Name)"
-            }} catch {{
-                Write-Log "Could not remove installed Appx $($pkg.Name): $($_.Exception.Message)" 'WARN'
-            }}
-        }}
+$AllInstalledPackages = @()
+try {{
+    $AllInstalledPackages = @(Get-AppxPackage -AllUsers -ErrorAction Stop)
+}} catch {{
+    Write-Log "Error querying installed Appx packages: $($_.Exception.Message)" 'ERROR'
+}}
 
-        $provisioned = Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -like "*$target*" }}
-        foreach ($prov in $provisioned) {{
-            if (Test-IsProtectedPackage -PackageName $prov.DisplayName) {{
-                Write-Log "Skipping protected provisioned package: $($prov.DisplayName)" 'WARN'
-                continue
-            }}
-            try {{
-                Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
-                Write-Log "Removed provisioned Appx package: $($prov.DisplayName)"
-            }} catch {{
-                Write-Log "Could not remove provisioned Appx $($prov.DisplayName): $($_.Exception.Message)" 'WARN'
-            }}
+$AllProvisionedPackages = @()
+try {{
+    $AllProvisionedPackages = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+}} catch {{
+    Write-Log "Error querying provisioned Appx packages: $($_.Exception.Message)" 'ERROR'
+}}
+
+$RemovedInstalled = @{{}}
+$RemovedProvisioned = @{{}}
+$bloatTotal = [Math]::Max(1, $BloatwareTargets.Count)
+$bloatIndex = 0
+
+foreach ($target in $BloatwareTargets) {{
+    $bloatIndex++
+    $bloatPct = 6 + [int][Math]::Floor(($bloatIndex / $bloatTotal) * 18)
+    Update-SplashProgress -Percent $bloatPct -Phase 'Removing preinstalled bloatware...' -Detail "Checking bloatware target: $target ($bloatIndex/$bloatTotal)"
+    $installed = $AllInstalledPackages | Where-Object {{ $_.Name -like "*$target*" }}
+    foreach ($pkg in $installed) {{
+        if ($RemovedInstalled.ContainsKey($pkg.PackageFullName)) {{
+            continue
         }}
-    }} catch {{
-        Write-Log "Error querying Appx pattern '$target': $($_.Exception.Message)" 'ERROR'
+        if (Test-IsProtectedPackage -PackageName $pkg.Name) {{
+            Write-Log "Skipping protected package: $($pkg.Name)" 'WARN'
+            continue
+        }}
+        try {{
+            Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
+            $RemovedInstalled[$pkg.PackageFullName] = $true
+            Write-Log "Removed installed Appx package: $($pkg.Name)"
+        }} catch {{
+            Write-Log "Could not remove installed Appx $($pkg.Name): $($_.Exception.Message)" 'WARN'
+        }}
+    }}
+
+    $provisioned = $AllProvisionedPackages | Where-Object {{ $_.DisplayName -like "*$target*" }}
+    foreach ($prov in $provisioned) {{
+        if ($RemovedProvisioned.ContainsKey($prov.PackageName)) {{
+            continue
+        }}
+        if (Test-IsProtectedPackage -PackageName $prov.DisplayName) {{
+            Write-Log "Skipping protected provisioned package: $($prov.DisplayName)" 'WARN'
+            continue
+        }}
+        try {{
+            Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
+            $RemovedProvisioned[$prov.PackageName] = $true
+            Write-Log "Removed provisioned Appx package: $($prov.DisplayName)"
+        }} catch {{
+            Write-Log "Could not remove provisioned Appx $($prov.DisplayName): $($_.Exception.Message)" 'WARN'
+        }}
     }}
 }}
+
+# Suppress 'ms-gamingoverlay' prompts after removing Xbox Game Bar
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'UseNexusForGameBarEnabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'ShowStartupPanel' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' -Name 'AppCaptureEnabled' -Value 0 -Type 'DWord'
 
 # Disable Widgets & Copilot policies cleanly
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' -Name 'AllowNewsAndInterests' -Value 0 -Type 'DWord'
@@ -262,6 +752,7 @@ fn render_telemetry_section() -> &'static str {
 # Phase: Disable Windows Telemetry & Ads
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Disabling Windows Telemetry and Ads...'
+Update-SplashProgress -Percent 26 -Phase 'Disabling Windows telemetry and ads...' -Detail 'Applying privacy and diagnostic policies...'
 
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -Value 0 -Type 'DWord'
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'DoNotShowFeedbackNotifications' -Value 1 -Type 'DWord'
@@ -315,11 +806,14 @@ fn render_gamedvr_section() -> &'static str {
 # Phase: Disable GameDVR & Background Apps
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Disabling GameDVR and background apps...'
+Update-SplashProgress -Percent 33 -Phase 'Disabling GameDVR and background apps...' -Detail 'Turning off background capture and UWP background tasks...'
 
 Set-RegistryValueSafe -Path 'HKCU:\System\GameConfigStore' -Name 'GameDVR_Enabled' -Value 0 -Type 'DWord'
 Set-RegistryValueSafe -Path 'HKCU:\System\GameConfigStore' -Name 'GameDVR_FSEBehaviorMode' -Value 2 -Type 'DWord'
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Name 'AllowGameDVR' -Value 0 -Type 'DWord'
 Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' -Name 'AppCaptureEnabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'UseNexusForGameBarEnabled' -Value 0 -Type 'DWord'
+Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'ShowStartupPanel' -Value 0 -Type 'DWord'
 
 # Disable background app execution globally
 Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -Value 1 -Type 'DWord'
@@ -335,6 +829,7 @@ fn render_power_plan_section() -> &'static str {
 # Phase: Set Power Plan to High Performance
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Configuring High Performance power plan...'
+Update-SplashProgress -Percent 39 -Phase 'Configuring High Performance power plan...' -Detail 'Activating High Performance profile and disabling AC sleep...'
 
 try {
     $highPerfGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
@@ -342,20 +837,31 @@ try {
     if ($LASTEXITCODE -ne 0) {
         Write-Log 'High Performance scheme not active by default; duplicating built-in template...' 'INFO'
         $dupOutput = & powercfg.exe -duplicatescheme $highPerfGuid 2>&1 | Out-String
-        if ($dupOutput -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+        $dupExit = $LASTEXITCODE
+        if ($dupExit -eq 0 -and $dupOutput -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
             $newGuid = $Matches[1]
             & powercfg.exe /setactive $newGuid 2>$null
-            Write-Log "Activated duplicated High Performance power scheme: $newGuid" 'SUCCESS'
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "Activated duplicated High Performance power scheme: $newGuid" 'SUCCESS'
+            } else {
+                Write-Log "Duplicated power scheme $newGuid but /setactive failed (ExitCode=$LASTEXITCODE; possibly Modern Standby S0)." 'WARN'
+            }
         } else {
-            Write-Log "Unable to activate High Performance scheme (possibly Modern Standby S0): $dupOutput" 'WARN'
+            Write-Log "Unable to activate High Performance scheme (possibly Modern Standby S0, ExitCode=$dupExit): $dupOutput" 'WARN'
         }
     } else {
         Write-Log "Activated High Performance power scheme: $highPerfGuid" 'SUCCESS'
     }
 
     & powercfg.exe /change standby-timeout-ac 0 2>$null
+    $standbyExit = $LASTEXITCODE
     & powercfg.exe /change hibernate-timeout-ac 0 2>$null
-    Write-Log 'Disabled AC sleep and hibernate timeouts.'
+    $hibExit = $LASTEXITCODE
+    if ($standbyExit -eq 0 -and $hibExit -eq 0) {
+        Write-Log 'Disabled AC sleep and hibernate timeouts.'
+    } else {
+        Write-Log "Could not disable AC sleep/hibernate timeouts (standby ExitCode=$standbyExit, hibernate ExitCode=$hibExit)." 'WARN'
+    }
 } catch {
     Write-Log "Power plan configuration failed: $($_.Exception.Message)" 'ERROR'
 }
@@ -368,15 +874,23 @@ fn render_lock_screen_section() -> &'static str {
 # Phase: Disable Lock Screen & Wake Sign-In Prompt
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Disabling Lock Screen and wake-from-sleep sign-in prompt...'
+Update-SplashProgress -Percent 45 -Phase 'Disabling lock screen and wake prompts...' -Detail 'Skipping lock screen and sleep sign-in prompts...'
 
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Name 'NoLockScreen' -Value 1 -Type 'DWord'
 Set-RegistryValueSafe -Path 'HKCU:\Control Panel\Desktop' -Name 'DelayLockInterval' -Value 0 -Type 'DWord'
 
 try {
     & powercfg.exe /SETACVALUEINDEX SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 2>$null
+    $acExit = $LASTEXITCODE
     & powercfg.exe /SETDCVALUEINDEX SCHEME_CURRENT SUB_NONE CONSOLELOCK 0 2>$null
+    $dcExit = $LASTEXITCODE
     & powercfg.exe /SETACTIVE SCHEME_CURRENT 2>$null
-    Write-Log 'Disabled password prompt on wake from sleep.' 'SUCCESS'
+    $actExit = $LASTEXITCODE
+    if ($acExit -eq 0 -and $dcExit -eq 0 -and $actExit -eq 0) {
+        Write-Log 'Disabled password prompt on wake from sleep.' 'SUCCESS'
+    } else {
+        Write-Log "Could not update wake sign-in power setting (AC=$acExit, DC=$dcExit, Active=$actExit)." 'WARN'
+    }
 } catch {
     Write-Log "Could not update wake sign-in power setting: $($_.Exception.Message)" 'WARN'
 }
@@ -389,6 +903,7 @@ fn render_living_room_tweaks_section() -> &'static str {
 # Phase: Living-Room Console Tweaks (Game Mode, HAGS, USB, Sticky Keys, Updates)
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Applying living-room console tweaks...'
+Update-SplashProgress -Percent 50 -Phase 'Applying living-room console tweaks...' -Detail 'Enabling Game Mode, HAGS, controller USB power, and update protections...'
 
 # Enable Windows Game Mode & Hardware-Accelerated GPU Scheduling (HAGS)
 Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -Value 1 -Type 'DWord'
@@ -409,9 +924,16 @@ try {
     $usbSubgroup = '2a737441-1930-4402-8d77-b2bebba308a3'
     $usbSuspendSetting = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
     & powercfg.exe /SETACVALUEINDEX SCHEME_CURRENT $usbSubgroup $usbSuspendSetting 0 2>$null
+    $usbAcExit = $LASTEXITCODE
     & powercfg.exe /SETDCVALUEINDEX SCHEME_CURRENT $usbSubgroup $usbSuspendSetting 0 2>$null
+    $usbDcExit = $LASTEXITCODE
     & powercfg.exe /SETACTIVE SCHEME_CURRENT 2>$null
-    Write-Log 'Disabled USB Selective Suspend for wireless controllers and dongles.' 'SUCCESS'
+    $usbActExit = $LASTEXITCODE
+    if ($usbAcExit -eq 0 -and $usbDcExit -eq 0 -and $usbActExit -eq 0) {
+        Write-Log 'Disabled USB Selective Suspend for wireless controllers and dongles.' 'SUCCESS'
+    } else {
+        Write-Log "Could not disable USB Selective Suspend (AC=$usbAcExit, DC=$usbDcExit, Active=$usbActExit)." 'WARN'
+    }
 } catch {
     Write-Log "Could not disable USB Selective Suspend: $($_.Exception.Message)" 'WARN'
 }
@@ -454,14 +976,22 @@ fn render_winget_section(config: &LobotomyConfig) -> String {
 # Phase: Install Gaming Runtimes & Console Launcher via winget
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Installing gaming runtimes and launcher via winget...'
+Update-SplashProgress -Percent 56 -Phase 'Installing gaming runtimes and launcher...' -Detail 'Locating Windows Package Manager (winget)...'
 
 function Resolve-WingetPath {{
     $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
     if ($cmd) {{
         return $cmd.Source
     }}
+    $appInstallerPkg = Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $appInstallerWinget = if ($appInstallerPkg -and $appInstallerPkg.InstallLocation) {{
+        Join-Path $appInstallerPkg.InstallLocation 'winget.exe'
+    }} else {{
+        $null
+    }}
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'),
+        $appInstallerWinget,
         (Get-ChildItem -Path 'C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
     )
     foreach ($candidate in $candidates) {{
@@ -492,20 +1022,26 @@ if (-not $WingetExe) {{
     Write-Log 'winget.exe was not found. Ensure internet connectivity and App Installer are available, then install packages manually.' 'ERROR'
 }} else {{
     Write-Log "Using winget at: $WingetExe"
+    $pkgTotal = [Math]::Max(1, $PackagesToInstall.Count)
+    $pkgIndex = 0
     foreach ($pkg in $PackagesToInstall) {{
+        $pkgIndex++
+        $pkgPct = 58 + [int][Math]::Floor((($pkgIndex - 1) / $pkgTotal) * 26)
+        Update-SplashProgress -Percent $pkgPct -Phase "Installing $($pkg.Name)..." -Detail "Downloading and installing $($pkg.Id) via winget ($pkgIndex/$pkgTotal)..."
         Write-Log "Installing $($pkg.Name) ($($pkg.Id))..."
         try {{
             $wingetArgs = @(
                 'install',
                 '--id', $pkg.Id,
                 '--exact',
+                '--source', 'winget',
                 '--silent',
                 '--accept-package-agreements',
                 '--accept-source-agreements',
                 '--disable-interactivity'
             )
-            $proc = Start-Process -FilePath $WingetExe -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow
-            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq -1978335189) {{
+            $proc = Start-Process -FilePath $WingetExe -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow -ErrorAction Stop
+            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq -1978335189 -or $proc.ExitCode -eq -1978335135) {{
                 Write-Log "Installed $($pkg.Name) successfully (ExitCode=$($proc.ExitCode))." 'SUCCESS'
             }} else {{
                 Write-Log "winget returned ExitCode=$($proc.ExitCode) for $($pkg.Id)." 'WARN'
@@ -526,6 +1062,7 @@ fn render_shell_section(config: &LobotomyConfig) -> String {
 # Phase: Console Shell Configuration (Standard Desktop)
 # ---------------------------------------------------------------------------
 Write-Log 'Standard Desktop selected; retaining default explorer.exe shell.' 'INFO'
+Update-SplashProgress -Percent 88 -Phase 'Configuring Standard Desktop shell...' -Detail 'Retaining default explorer.exe desktop shell...'
 "#
         .to_string();
     }
@@ -573,7 +1110,8 @@ Write-Log 'Standard Desktop selected; retaining default explorer.exe shell.' 'IN
             String::new(),
         ),
         ConsoleLauncher::Custom => {
-            let escaped_path = escape_ps_single_quoted(config.custom_launcher_path.trim());
+            let normalized_path = config.custom_launcher_path.trim().replace('/', "\\");
+            let escaped_path = escape_ps_single_quoted(&normalized_path);
             let expand_expr =
                 format!("[System.Environment]::ExpandEnvironmentVariables('{escaped_path}')");
             let trimmed_args = config.custom_launcher_args.trim();
@@ -599,24 +1137,77 @@ Write-Log 'Standard Desktop selected; retaining default explorer.exe shell.' 'IN
 # Always write helper scripts for restoring explorer.exe or re-applying shell replacement
 $RestoreScriptPath = Join-Path $LobotomyDir 'restore-desktop.ps1'
 @'
-Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe'
+#Requires -Version 5.1
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Error 'Please run C:\LobotomyOS\restore-desktop.ps1 as Administrator.'
+    exit 1
+}
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe' -ErrorAction Stop
 Write-Host 'Winlogon Shell restored to explorer.exe. Reboot to apply.'
 '@ | Set-Content -LiteralPath $RestoreScriptPath -Encoding UTF8
 
 if ($LauncherFound) {
     $ShellCommand = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
-    Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String'
-    Write-Log "Winlogon Shell replaced with: $ShellCommand" 'SUCCESS'
+    if (Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String' -PassThru) {
+        Write-Log "Winlogon Shell replaced with: $ShellCommand" 'SUCCESS'
+    }
 } else {
     Write-Log "Launcher executable not found at expected path ($LauncherExe). Skipping Winlogon Shell replacement to prevent a black screen." 'ERROR'
     Write-Log 'Once the launcher is installed, run C:\LobotomyOS\apply-shell.ps1 as Administrator.' 'WARN'
     $ApplyScriptPath = Join-Path $LobotomyDir 'apply-shell.ps1'
-    $ExpectedShell = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
-    $EscapedExpectedShell = $ExpectedShell.Replace("'", "''")
-    @(
-        "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value '$EscapedExpectedShell'"
-        "Write-Host 'Winlogon Shell updated. Reboot to apply.'"
-    ) | Set-Content -LiteralPath $ApplyScriptPath -Encoding UTF8
+    function ConvertTo-PsSingleQuotedLiteral {
+        param([string]$Value)
+        if ($null -eq $Value) { return '' }
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($ch in $Value.ToCharArray()) {
+            $code = [int]$ch
+            if ($code -eq 0x0027 -or $code -eq 0x2018 -or $code -eq 0x2019 -or $code -eq 0x201A -or $code -eq 0x201B) {
+                [void]$sb.Append($ch)
+                [void]$sb.Append($ch)
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+    $candidateLines = @()
+    foreach ($cand in $LauncherCandidates) {
+        if ($cand) {
+            $escapedCand = ConvertTo-PsSingleQuotedLiteral -Value $cand
+            $candidateLines += "    '$escapedCand'"
+        }
+    }
+    $escapedApplyArgs = ConvertTo-PsSingleQuotedLiteral -Value $LauncherArgs
+    $applyLines = @(
+        '#Requires -Version 5.1'
+        '$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
+        'if (-not $isAdmin) {'
+        "    Write-Error 'Please run C:\LobotomyOS\apply-shell.ps1 as Administrator.'"
+        '    exit 1'
+        '}'
+        '$Candidates = @('
+    )
+    $applyLines += $candidateLines
+    $applyLines += @(
+        ')'
+        "`$LauncherArgs = '$escapedApplyArgs'"
+        '$FoundExe = $null'
+        'foreach ($candidate in $Candidates) {'
+        '    if ($candidate -and (Test-Path -LiteralPath $candidate)) {'
+        '        $FoundExe = $candidate'
+        '        break'
+        '    }'
+        '}'
+        'if (-not $FoundExe) {'
+        "    Write-Error 'Launcher executable was not found on disk. Keeping explorer.exe to prevent a black screen.'"
+        '    exit 1'
+        '}'
+        '$ShellCommand = if ($LauncherArgs) { "`"$FoundExe`"$LauncherArgs" } else { "`"$FoundExe`"" }'
+        "Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value `$ShellCommand -ErrorAction Stop"
+        'Write-Host "Winlogon Shell updated to: $ShellCommand. Reboot to apply."'
+    )
+    $applyLines | Set-Content -LiteralPath $ApplyScriptPath -Encoding UTF8
 }
 "#
     } else {
@@ -624,11 +1215,12 @@ if ($LauncherFound) {
 # Autostart-only mode: keep explorer.exe as shell and register launcher in HKCU Run
 Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe' -Type 'String'
 $RunCommand = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
-Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LobotomyOSLauncher' -Value $RunCommand -Type 'String'
-if ($LauncherFound) {
-    Write-Log "Configured Autostart-only launcher: $RunCommand" 'SUCCESS'
-} else {
-    Write-Log "Registered Autostart entry for $RunCommand, though the executable was not yet detected on disk." 'WARN'
+if (Set-RegistryValueSafe -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LobotomyOSLauncher' -Value $RunCommand -Type 'String' -PassThru) {
+    if ($LauncherFound) {
+        Write-Log "Configured Autostart-only launcher: $RunCommand" 'SUCCESS'
+    } else {
+        Write-Log "Registered Autostart entry for $RunCommand, though the executable was not yet detected on disk." 'WARN'
+    }
 }
 "#
     };
@@ -639,6 +1231,7 @@ if ($LauncherFound) {
 # Phase: Configure Console Shell
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Configuring console shell ({safe_launcher_label})...'
+Update-SplashProgress -Percent 86 -Phase 'Configuring {safe_launcher_label} shell...' -Detail 'Verifying launcher executable on disk before applying shell settings...'
 
 $LauncherCandidates = {candidate_paths}
 $LauncherArgs = '{safe_extra_args}'
@@ -667,6 +1260,7 @@ fn render_emergency_fallback_section() -> &'static str {
 # Phase: Install Emergency Fallback Hotkey (Ctrl+Alt+Shift+E -> explorer.exe)
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Installing Emergency Fallback hotkey script (Ctrl+Alt+Shift+E)...'
+Update-SplashProgress -Percent 93 -Phase 'Installing emergency desktop recovery hotkey...' -Detail 'Registering Ctrl+Alt+Shift+E logon task...'
 
 $FallbackScriptPath = Join-Path $LobotomyDir 'emergency-fallback.ps1'
 $FallbackScriptContent = @'
@@ -740,19 +1334,26 @@ try {
 '@
 
 try {
-    Set-Content -LiteralPath $FallbackScriptPath -Value $FallbackScriptContent -Encoding UTF8
+    Set-Content -LiteralPath $FallbackScriptPath -Value $FallbackScriptContent -Encoding UTF8 -ErrorAction Stop
     Write-Log "Wrote emergency fallback script to $FallbackScriptPath"
 
+    # Allow the non-elevated interactive user token to append to C:\LobotomyOS\fallback.log
+    try {
+        & icacls.exe $LobotomyDir /grant "${env:USERNAME}:(OI)(CI)M" /Q 2>$null | Out-Null
+    } catch {
+        # Best-effort ACL update
+    }
+
     $TaskName = 'LobotomyOS-EmergencyFallback'
-    $TaskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$FallbackScriptPath`""
-    $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn
-    $TaskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
-    $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+    $TaskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$FallbackScriptPath`"" -ErrorAction Stop
+    $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn -ErrorAction Stop
+    $TaskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -ErrorAction Stop
+    $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited -ErrorAction Stop
 
-    Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Trigger $TaskTrigger -Settings $TaskSettings -Principal $TaskPrincipal -Force | Out-Null
-    Write-Log "Registered Scheduled Task '$TaskName' to start at logon (works even with Winlogon Shell replacement)." 'SUCCESS'
+    Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Trigger $TaskTrigger -Settings $TaskSettings -Principal $TaskPrincipal -Force -ErrorAction Stop | Out-Null
+    Write-Log "Registered Scheduled Task '$TaskName' to start at logon (standard user token so explorer.exe launches normally even with Winlogon Shell replacement)." 'SUCCESS'
 
-    Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$FallbackScriptPath -WindowStyle Hidden
+    Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$FallbackScriptPath -WindowStyle Hidden -ErrorAction Stop
     Write-Log 'Started emergency fallback hotkey listener (Ctrl+Alt+Shift+E -> explorer.exe).' 'SUCCESS'
 } catch {
     Write-Log "Failed to install emergency fallback hotkey script: $($_.Exception.Message)" 'ERROR'
@@ -761,12 +1362,23 @@ try {
 }
 
 fn render_footer(config: &LobotomyConfig) -> String {
-    let reboot_note = if config.effective_shell_replacement() {
-        "Rebooting in 15 seconds to enter console mode (run 'shutdown /a' to cancel)."
+    let (reboot_note, shutdown_comment, completion_phase) = if config.effective_shell_replacement()
+    {
+        (
+            "Rebooting in 15 seconds to enter console mode (run 'shutdown /a' to cancel).",
+            "LobotomyOS setup complete. Rebooting into console mode...",
+            "Rebooting into console mode...",
+        )
     } else {
-        "LobotomyOS setup complete! Rebooting in 15 seconds to apply all tweaks (run 'shutdown /a' to cancel)."
+        (
+            "LobotomyOS setup complete! Rebooting in 15 seconds to apply all tweaks (run 'shutdown /a' to cancel).",
+            "LobotomyOS setup complete. Rebooting to apply tweaks...",
+            "Setup complete! Rebooting to apply tweaks...",
+        )
     };
     let safe_note = escape_ps_single_quoted(reboot_note);
+    let safe_shutdown_comment = escape_ps_single_quoted(shutdown_comment);
+    let safe_completion_phase = escape_ps_single_quoted(completion_phase);
 
     format!(
         r#"
@@ -778,11 +1390,29 @@ Write-Log 'LobotomyOS Console Setup Finished' 'SUCCESS'
 Write-Log 'Full log saved at: C:\LobotomyOS\setup.log'
 Write-Log '{safe_note}'
 Write-Log '=================================================================='
+Update-SplashProgress -Percent 100 -Phase '{safe_completion_phase}' -Detail '{safe_note}'
 
+$rebootScheduled = $false
 try {{
-    & shutdown.exe /r /t 15 /c 'LobotomyOS setup complete. Rebooting into console mode...'
+    & shutdown.exe /r /t 15 /c '{safe_shutdown_comment}'
+    if ($LASTEXITCODE -eq 0) {{
+        $rebootScheduled = $true
+    }}
 }} catch {{
     Write-Log "Automatic reboot could not be scheduled: $($_.Exception.Message)" 'WARN'
+}}
+
+if ($rebootScheduled -and $script:SplashScreen) {{
+    for ($sec = 15; $sec -ge 1; $sec--) {{
+        if (-not $script:SplashScreen.IsOpen) {{
+            break
+        }}
+        Update-SplashProgress -Percent 100 -Phase '{safe_completion_phase}' -Detail "Rebooting in $sec second(s)... (Esc to hide, or run 'shutdown /a' to cancel)"
+        Start-Sleep -Seconds 1
+    }}
+}}
+}} finally {{
+    Close-SplashScreen
 }}
 "#
     )
@@ -795,13 +1425,14 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         return Err(PsGenError::InvalidConfig(errors));
     }
 
-    let mut sections: Vec<String> = vec![render_header(config)];
+    let mut sections: Vec<String> =
+        vec![render_header(config), render_splash_section().to_string()];
 
     if config.remove_bloatware {
         sections.push(render_debloat_section());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping bloatware removal (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping bloatware removal (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 25 -Phase 'Skipping bloatware removal...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -810,7 +1441,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_telemetry_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping telemetry tweaks (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping telemetry tweaks (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 32 -Phase 'Skipping telemetry tweaks...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -819,7 +1450,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_gamedvr_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping GameDVR tweaks (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping GameDVR tweaks (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 38 -Phase 'Skipping GameDVR tweaks...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -828,7 +1459,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_power_plan_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping High Performance power plan (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping High Performance power plan (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 44 -Phase 'Skipping power plan configuration...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -837,7 +1468,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_lock_screen_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping Lock Screen tweaks (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping Lock Screen tweaks (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 49 -Phase 'Skipping lock screen tweaks...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -846,7 +1477,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_living_room_tweaks_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping living-room console tweaks (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping living-room console tweaks (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 55 -Phase 'Skipping living-room console tweaks...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }
@@ -858,7 +1489,7 @@ pub fn generate_console_setup_ps1(config: &LobotomyConfig) -> Result<String, PsG
         sections.push(render_emergency_fallback_section().to_string());
     } else {
         sections.push(
-            "\nWrite-Log 'Skipping emergency fallback script (disabled in kit configuration).' 'INFO'\n"
+            "\nWrite-Log 'Skipping emergency fallback script (disabled in kit configuration).' 'INFO'\nUpdate-SplashProgress -Percent 96 -Phase 'Skipping emergency fallback hotkey...' -Detail 'Disabled in kit configuration.'\n"
                 .to_string(),
         );
     }

@@ -15,7 +15,9 @@ use eframe::egui::{
 use lobotomy_os::config::{
     validate_config, ConsoleLauncher, KeyboardLayout, LobotomyConfig, WindowsLanguage,
 };
-use lobotomy_os::drive_utils::{detect_removable_drives, write_deployment_kit, DetectedDrive};
+use lobotomy_os::drive_utils::{
+    check_windows_installer_media, detect_removable_drives, write_deployment_kit, DetectedDrive,
+};
 use lobotomy_os::iso_builder::write_kit_iso;
 use lobotomy_os::preset::{load_preset, save_preset};
 use lobotomy_os::ps_generator::generate_console_setup_ps1;
@@ -26,7 +28,7 @@ use lobotomy_os::usb_flasher::{
 use lobotomy_os::xml_generator::generate_autounattend_xml;
 use lobotomy_os::{APP_TITLE, APP_VERSION};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 // Minimalist dark palette
 const BG_WINDOW: Color32 = Color32::from_rgb(14, 17, 22); // #0E1116
@@ -133,14 +135,18 @@ struct PendingFlashConfirmation {
     drive_display: String,
     iso_display: String,
     request: UsbFlashRequest,
+    username: String,
     shell_summary: String,
+    emergency_fallback: bool,
 }
 
 struct ActiveFlashJob {
     rx: Receiver<FlashUpdate>,
     percent: u8,
     status_text: String,
+    username: String,
     shell_summary: String,
+    emergency_fallback: bool,
 }
 
 pub struct LobotomyApp {
@@ -210,6 +216,15 @@ impl LobotomyApp {
     }
 
     fn refresh_drives(&mut self, initial: bool) {
+        let prev_flash_root = self
+            .all_removable_drives
+            .get(self.selected_flash_usb_idx)
+            .map(|d| d.root.clone());
+        let prev_verified_root = self
+            .verified_drives
+            .get(self.selected_verified_usb_idx)
+            .map(|d| d.root.clone());
+
         let all = detect_removable_drives();
         let verified: Vec<DetectedDrive> = all
             .iter()
@@ -220,12 +235,18 @@ impl LobotomyApp {
         self.all_removable_drives = all;
         self.verified_drives = verified;
 
-        if self.selected_flash_usb_idx >= self.all_removable_drives.len() {
-            self.selected_flash_usb_idx = 0;
-        }
-        if self.selected_verified_usb_idx >= self.verified_drives.len() {
-            self.selected_verified_usb_idx = 0;
-        }
+        self.selected_flash_usb_idx = prev_flash_root
+            .as_ref()
+            .and_then(|root| {
+                self.all_removable_drives
+                    .iter()
+                    .position(|d| &d.root == root)
+            })
+            .unwrap_or(0);
+        self.selected_verified_usb_idx = prev_verified_root
+            .as_ref()
+            .and_then(|root| self.verified_drives.iter().position(|d| &d.root == root))
+            .unwrap_or(0);
 
         if initial {
             self.log(LogLevel::Info, format!("{APP_TITLE} v{APP_VERSION} ready."));
@@ -269,22 +290,37 @@ impl LobotomyApp {
     }
 
     fn poll_active_flash(&mut self) {
-        let mut finished_outcome: Option<(Result<String, String>, String)> = None;
+        let mut finished_outcome: Option<(Result<String, String>, String, String, bool)> = None;
         let mut new_logs: Vec<(LogLevel, String)> = Vec::new();
 
         if let Some(job) = self.active_flash.as_mut() {
-            while let Ok(update) = job.rx.try_recv() {
-                match update {
-                    FlashUpdate::Progress { percent, message } => {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(FlashUpdate::Progress { percent, message }) => {
                         job.percent = percent;
                         job.status_text = message.clone();
                         new_logs.push((LogLevel::Info, format!("[{percent}%] {message}")));
                     }
-                    FlashUpdate::Log(msg) => {
+                    Ok(FlashUpdate::Log(msg)) => {
                         new_logs.push((LogLevel::Info, msg));
                     }
-                    FlashUpdate::Finished(res) => {
-                        finished_outcome = Some((res, job.shell_summary.clone()));
+                    Ok(FlashUpdate::Finished(res)) => {
+                        finished_outcome = Some((
+                            res,
+                            job.username.clone(),
+                            job.shell_summary.clone(),
+                            job.emergency_fallback,
+                        ));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished_outcome = Some((
+                            Err("USB flash background task terminated unexpectedly.".to_string()),
+                            job.username.clone(),
+                            job.shell_summary.clone(),
+                            job.emergency_fallback,
+                        ));
                         break;
                     }
                 }
@@ -295,16 +331,15 @@ impl LobotomyApp {
             self.log(lvl, msg);
         }
 
-        if let Some((outcome, shell_summary)) = finished_outcome {
+        if let Some((outcome, username, shell_summary, emergency_fallback)) = finished_outcome {
             self.active_flash = None;
             match outcome {
                 Ok(usb_root) => {
                     self.log(
                         LogLevel::Success,
                         format!(
-                            "Bootable Windows 11 + LobotomyOS USB ready at {usb_root}! User='{}', Shell='{shell_summary}', EmergencyFallback={}.",
-                            self.config.username,
-                            if self.config.emergency_fallback { "ON" } else { "OFF" }
+                            "Bootable Windows 11 + LobotomyOS USB ready at {usb_root}! User='{username}', Shell='{shell_summary}', EmergencyFallback={}.",
+                            if emergency_fallback { "ON" } else { "OFF" }
                         ),
                     );
                     self.banner = Some(StatusBanner {
@@ -335,10 +370,7 @@ impl LobotomyApp {
             .pick_file()
         {
             match load_preset(&path) {
-                Ok(mut loaded) => {
-                    if loaded.launcher == ConsoleLauncher::Desktop {
-                        loaded.shell_replacement = false;
-                    }
+                Ok(loaded) => {
                     let errors = validate_config(&loaded);
                     self.config = loaded;
                     if errors.is_empty() {
@@ -360,6 +392,11 @@ impl LobotomyApp {
                                 errors.join("; ")
                             ),
                         );
+                        self.banner = Some(StatusBanner {
+                            is_error: true,
+                            title: "Preset Loaded with Validation Warnings".to_string(),
+                            detail: errors.join("\n"),
+                        });
                     }
                 }
                 Err(err) => {
@@ -526,7 +563,9 @@ impl LobotomyApp {
                     drive_display: drive.flash_display_name(),
                     iso_display,
                     request: req,
+                    username: self.config.username.clone(),
                     shell_summary,
+                    emergency_fallback: self.config.emergency_fallback,
                 });
             }
             OutputMode::ExistingWindowsUsb => {
@@ -553,6 +592,21 @@ impl LobotomyApp {
                         title: "USB Drive Unmounted".to_string(),
                         detail: msg.to_string(),
                     });
+                    self.refresh_drives(false);
+                    return;
+                }
+                if check_windows_installer_media(&drive.root).is_none() {
+                    let msg = format!(
+                        "Drive {} no longer contains verified Windows 11 installation media (sources\\install.wim, install.esd, or install.swm). Refreshed drive list.",
+                        drive.root.display()
+                    );
+                    self.log(LogLevel::Error, msg.clone());
+                    self.banner = Some(StatusBanner {
+                        is_error: true,
+                        title: "USB Drive Not Verified".to_string(),
+                        detail: msg,
+                    });
+                    self.refresh_drives(false);
                     return;
                 }
                 self.write_folder_kit(drive.root, &xml_content, &ps_content, &shell_summary);
@@ -667,7 +721,9 @@ impl LobotomyApp {
                     rx,
                     percent: 2,
                     status_text: "Requesting Administrator permission (UAC)...".to_string(),
+                    username: pending.username,
                     shell_summary: pending.shell_summary,
+                    emergency_fallback: pending.emergency_fallback,
                 });
             }
             Err(err) => {
@@ -870,7 +926,6 @@ impl LobotomyApp {
             );
             ui.add_space(2.0);
 
-            let prev_launcher = self.config.launcher;
             ComboBox::from_id_salt("launcher_combo")
                 .width(ui.available_width())
                 .selected_text(launcher_display_label(self.config.launcher))
@@ -888,12 +943,6 @@ impl LobotomyApp {
                         });
                     }
                 });
-
-            if self.config.launcher != prev_launcher
-                && self.config.launcher == ConsoleLauncher::Desktop
-            {
-                self.config.shell_replacement = false;
-            }
 
             ui.add_space(4.0);
             ui.label(
@@ -1304,12 +1353,15 @@ impl LobotomyApp {
                         cols[0].add_space(4.0);
 
                         let is_desktop = self.config.launcher == ConsoleLauncher::Desktop;
-                        if is_desktop {
-                            self.config.shell_replacement = false;
-                        }
+                        let mut desktop_unchecked = false;
+                        let shell_checked = if is_desktop {
+                            &mut desktop_unchecked
+                        } else {
+                            &mut self.config.shell_replacement
+                        };
                         checkbox_with_info(
                             &mut cols[0],
-                            &mut self.config.shell_replacement,
+                            shell_checked,
                             "Replace explorer.exe Shell in Winlogon (Recommended)",
                             "Boots straight into your game launcher instead of loading the Windows taskbar/desktop. Verifies the launcher exists first and always writes C:\\LobotomyOS\\restore-desktop.ps1.",
                             !is_desktop,
@@ -1665,31 +1717,35 @@ impl eframe::App for LobotomyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_active_flash();
 
+        let modal_open = self.pending_flash_confirm.is_some();
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
-                self.render_header(ui);
-                ui.add_space(10.0);
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    self.render_header(ui);
+                    ui.add_space(10.0);
 
-                ScrollArea::vertical()
-                    .id_salt("main_content_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.columns(2, |cols| {
-                            cols[0].spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
-                            self.render_account_card(&mut cols[0]);
-                            self.render_launcher_card(&mut cols[0]);
+                    ScrollArea::vertical()
+                        .id_salt("main_content_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.columns(2, |cols| {
+                                cols[0].spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                                self.render_account_card(&mut cols[0]);
+                                self.render_launcher_card(&mut cols[0]);
 
-                            cols[1].spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
-                            self.render_target_card(&mut cols[1]);
+                                cols[1].spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                                self.render_target_card(&mut cols[1]);
+                            });
+
+                            ui.add_space(10.0);
+                            self.render_advanced_section(ui);
+
+                            ui.add_space(12.0);
+                            self.render_action_and_log(ui);
                         });
-
-                        ui.add_space(10.0);
-                        self.render_advanced_section(ui);
-
-                        ui.add_space(12.0);
-                        self.render_action_and_log(ui);
-                    });
+                });
             });
 
         self.render_flash_confirmation_modal(ctx);
