@@ -962,7 +962,7 @@ fn render_winget_section(config: &LobotomyConfig) -> String {
 
     let extra_note = match config.launcher {
         ConsoleLauncher::EsDe => {
-            "\nWrite-Log 'ES-DE is distributed via es-de.org rather than winget; install ES-DE and run C:\\LobotomyOS\\apply-shell.ps1 if not already present.' 'INFO'\n"
+            "\nWrite-Log 'ES-DE is distributed via es-de.org rather than winget; install ES-DE and run C:\\LobotomyOS\\apply-shell.cmd if not already present.' 'INFO'\n"
         }
         ConsoleLauncher::Custom => {
             "\nWrite-Log 'Custom executable launcher selected; skipping automatic launcher installation via winget.' 'INFO'\n"
@@ -976,7 +976,43 @@ fn render_winget_section(config: &LobotomyConfig) -> String {
 # Phase: Install Gaming Runtimes & Console Launcher via winget
 # ---------------------------------------------------------------------------
 Write-Log 'Phase: Installing gaming runtimes and launcher via winget...'
-Update-SplashProgress -Percent 56 -Phase 'Installing gaming runtimes and launcher...' -Detail 'Locating Windows Package Manager (winget)...'
+Update-SplashProgress -Percent 56 -Phase 'Installing gaming runtimes and launcher...' -Detail 'Checking internet connection...'
+
+function Test-InternetReady {{
+    try {{
+        if (-not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) {{
+            return $false
+        }}
+        $null = [System.Net.Dns]::GetHostAddresses('cdn.winget.microsoft.com')
+        return $true
+    }} catch {{
+        return $false
+    }}
+}}
+
+# Network adapters (especially Wi-Fi) may still be connecting at first logon.
+$NetworkWaitSeconds = 180
+$networkReady = Test-InternetReady
+if (-not $networkReady) {{
+    Write-Log "No internet connection yet; waiting up to $NetworkWaitSeconds seconds before installing packages..." 'WARN'
+    $networkWaitStart = Get-Date
+    while (-not $networkReady) {{
+        $waited = [int]((Get-Date) - $networkWaitStart).TotalSeconds
+        if ($waited -ge $NetworkWaitSeconds) {{
+            break
+        }}
+        Update-SplashProgress -Percent 57 -Phase 'Waiting for an internet connection...' -Detail "Plug in Ethernet, or press Esc to hide this screen and join Wi-Fi ($waited / $NetworkWaitSeconds seconds)..."
+        Start-Sleep -Seconds 5
+        $networkReady = Test-InternetReady
+    }}
+}}
+if ($networkReady) {{
+    Write-Log 'Internet connection available.' 'SUCCESS'
+}} else {{
+    Write-Log "No internet connection after $NetworkWaitSeconds seconds; winget installs will likely fail. Connect to the internet and install the launcher manually." 'ERROR'
+}}
+
+Update-SplashProgress -Percent 57 -Phase 'Installing gaming runtimes and launcher...' -Detail 'Locating Windows Package Manager (winget)...'
 
 function Resolve-WingetPath {{
     $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
@@ -1029,25 +1065,35 @@ if (-not $WingetExe) {{
         $pkgPct = 58 + [int][Math]::Floor((($pkgIndex - 1) / $pkgTotal) * 26)
         Update-SplashProgress -Percent $pkgPct -Phase "Installing $($pkg.Name)..." -Detail "Downloading and installing $($pkg.Id) via winget ($pkgIndex/$pkgTotal)..."
         Write-Log "Installing $($pkg.Name) ($($pkg.Id))..."
-        try {{
-            $wingetArgs = @(
-                'install',
-                '--id', $pkg.Id,
-                '--exact',
-                '--source', 'winget',
-                '--silent',
-                '--accept-package-agreements',
-                '--accept-source-agreements',
-                '--disable-interactivity'
-            )
-            $proc = Start-Process -FilePath $WingetExe -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow -ErrorAction Stop
-            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq -1978335189 -or $proc.ExitCode -eq -1978335135) {{
-                Write-Log "Installed $($pkg.Name) successfully (ExitCode=$($proc.ExitCode))." 'SUCCESS'
-            }} else {{
-                Write-Log "winget returned ExitCode=$($proc.ExitCode) for $($pkg.Id)." 'WARN'
+        $wingetArgs = @(
+            'install',
+            '--id', $pkg.Id,
+            '--exact',
+            '--source', 'winget',
+            '--silent',
+            '--accept-package-agreements',
+            '--accept-source-agreements',
+            '--disable-interactivity'
+        )
+        # winget often fails transiently right after first logon (source initialization, network), so retry once.
+        $maxAttempts = 2
+        $pkgInstalled = $false
+        for ($attempt = 1; $attempt -le $maxAttempts -and -not $pkgInstalled; $attempt++) {{
+            if ($attempt -gt 1) {{
+                Write-Log "Retrying $($pkg.Id) in 15 seconds (attempt $attempt of $maxAttempts)..." 'WARN'
+                Start-Sleep -Seconds 15
             }}
-        }} catch {{
-            Write-Log "Failed to install $($pkg.Id): $($_.Exception.Message)" 'ERROR'
+            try {{
+                $proc = Start-Process -FilePath $WingetExe -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow -ErrorAction Stop
+                if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq -1978335189 -or $proc.ExitCode -eq -1978335135) {{
+                    Write-Log "Installed $($pkg.Name) successfully (ExitCode=$($proc.ExitCode))." 'SUCCESS'
+                    $pkgInstalled = $true
+                }} else {{
+                    Write-Log "winget returned ExitCode=$($proc.ExitCode) for $($pkg.Id) (attempt $attempt of $maxAttempts)." 'WARN'
+                }}
+            }} catch {{
+                Write-Log "Failed to install $($pkg.Id) (attempt $attempt of $maxAttempts): $($_.Exception.Message)" 'ERROR'
+            }}
         }}
     }}
 }}{extra_note}
@@ -1134,27 +1180,60 @@ Update-SplashProgress -Percent 88 -Phase 'Configuring Standard Desktop shell...'
 
     let apply_block = if config.effective_shell_replacement() {
         r#"
+# Each helper .ps1 gets a matching .cmd wrapper that requests Administrator rights and runs it
+# with -ExecutionPolicy Bypass: Windows 11's default execution policy (Restricted) blocks .ps1 files.
+function Write-ElevatedCmdWrapper {
+    param([Parameter(Mandatory = $true)][string]$ScriptName)
+    $cmdName = [System.IO.Path]::ChangeExtension($ScriptName, '.cmd')
+    # goto labels instead of parenthesized blocks: simpler to get right in cmd and exit codes propagate.
+    $cmdLines = @(
+        '@echo off'
+        "rem LobotomyOS: runs $ScriptName as Administrator with ExecutionPolicy Bypass."
+        'fltmc >nul 2>&1'
+        'if not errorlevel 1 goto run'
+        'if /i "%~1"=="--elevated" goto denied'
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath ''%~f0'' -ArgumentList ''--elevated'' -Verb RunAs"'
+        'if errorlevel 1 pause'
+        'exit /b'
+        ':denied'
+        'echo Administrator rights are required. Right-click this file and choose Run as administrator.'
+        'pause'
+        'exit /b 1'
+        ':run'
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0$ScriptName`""
+        'pause'
+    )
+    try {
+        $cmdLines | Set-Content -LiteralPath (Join-Path $LobotomyDir $cmdName) -Encoding ASCII -ErrorAction Stop
+        Write-Log "Wrote $cmdName (double-click it to run $ScriptName as Administrator)."
+    } catch {
+        Write-Log "Failed to write $cmdName : $($_.Exception.Message)" 'ERROR'
+    }
+}
+
 # Always write helper scripts for restoring explorer.exe or re-applying shell replacement
 $RestoreScriptPath = Join-Path $LobotomyDir 'restore-desktop.ps1'
 @'
 #Requires -Version 5.1
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Error 'Please run C:\LobotomyOS\restore-desktop.ps1 as Administrator.'
+    Write-Error 'Please run C:\LobotomyOS\restore-desktop.cmd (it requests Administrator rights).'
     exit 1
 }
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value 'explorer.exe' -ErrorAction Stop
 Write-Host 'Winlogon Shell restored to explorer.exe. Reboot to apply.'
 '@ | Set-Content -LiteralPath $RestoreScriptPath -Encoding UTF8
+Write-ElevatedCmdWrapper -ScriptName 'restore-desktop.ps1'
 
 if ($LauncherFound) {
     $ShellCommand = if ($LauncherArgs) { "`"$LauncherExe`"$LauncherArgs" } else { "`"$LauncherExe`"" }
     if (Set-RegistryValueSafe -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell' -Value $ShellCommand -Type 'String' -PassThru) {
         Write-Log "Winlogon Shell replaced with: $ShellCommand" 'SUCCESS'
+        Write-Log 'To return to the Windows desktop later, run C:\LobotomyOS\restore-desktop.cmd and reboot.'
     }
 } else {
     Write-Log "Launcher executable not found at expected path ($LauncherExe). Skipping Winlogon Shell replacement to prevent a black screen." 'ERROR'
-    Write-Log 'Once the launcher is installed, run C:\LobotomyOS\apply-shell.ps1 as Administrator.' 'WARN'
+    Write-Log 'Once the launcher is installed, run C:\LobotomyOS\apply-shell.cmd (it requests Administrator rights).' 'WARN'
     $ApplyScriptPath = Join-Path $LobotomyDir 'apply-shell.ps1'
     function ConvertTo-PsSingleQuotedLiteral {
         param([string]$Value)
@@ -1183,7 +1262,7 @@ if ($LauncherFound) {
         '#Requires -Version 5.1'
         '$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
         'if (-not $isAdmin) {'
-        "    Write-Error 'Please run C:\LobotomyOS\apply-shell.ps1 as Administrator.'"
+        "    Write-Error 'Please run C:\LobotomyOS\apply-shell.cmd (it requests Administrator rights).'"
         '    exit 1'
         '}'
         '$Candidates = @('
@@ -1208,6 +1287,7 @@ if ($LauncherFound) {
         'Write-Host "Winlogon Shell updated to: $ShellCommand. Reboot to apply."'
     )
     $applyLines | Set-Content -LiteralPath $ApplyScriptPath -Encoding UTF8
+    Write-ElevatedCmdWrapper -ScriptName 'apply-shell.ps1'
 }
 "#
     } else {
@@ -1276,6 +1356,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 public sealed class LobotomyHotkeyWindow : NativeWindow, IDisposable {
     private const int WM_HOTKEY = 0x0312;
@@ -1284,6 +1365,10 @@ public sealed class LobotomyHotkeyWindow : NativeWindow, IDisposable {
     private const uint MOD_CONTROL = 0x0002;
     private const uint MOD_SHIFT = 0x0004;
     private const uint VK_E = 0x45;
+    private const string WinlogonKeyPath = @"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    private const string MarkerKeyPath = @"Software\LobotomyOS";
+    private const string MarkerValueName = "ShellOverrideActive";
+    private const int ShellOverrideMilliseconds = 20000;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -1291,29 +1376,108 @@ public sealed class LobotomyHotkeyWindow : NativeWindow, IDisposable {
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    private readonly System.Windows.Forms.Timer _restoreTimer = new System.Windows.Forms.Timer();
+
     public bool Registered { get; private set; }
 
     public LobotomyHotkeyWindow() {
+        // Clear a temporary shell override left behind if a previous listener was killed mid-recovery.
+        RestoreShellOverride();
+        _restoreTimer.Interval = ShellOverrideMilliseconds;
+        _restoreTimer.Tick += delegate(object s, EventArgs e) {
+            _restoreTimer.Stop();
+            RestoreShellOverride();
+        };
         CreateHandle(new CreateParams());
         Registered = RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_E);
+        if (!Registered) {
+            Log("Could not register Ctrl+Alt+Shift+E (Win32 error " + Marshal.GetLastWin32Error() + "); another program may already use it.");
+        }
     }
 
     protected override void WndProc(ref Message m) {
         if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID) {
-            try {
-                Process.Start("explorer.exe");
-                File.AppendAllText(
-                    @"C:\LobotomyOS\fallback.log",
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " - Emergency hotkey triggered: launched explorer.exe" + Environment.NewLine
-                );
-            } catch {
-                // Best-effort launch
-            }
+            LaunchDesktop();
         }
         base.WndProc(ref m);
     }
 
+    private void LaunchDesktop() {
+        try {
+            // With a replaced Winlogon shell, explorer.exe may open only a folder window because it
+            // is not the configured shell. When no desktop shell is running, point this user's
+            // shell at explorer.exe briefly so it starts the full desktop and taskbar.
+            bool overridden = GetShellWindow() == IntPtr.Zero && ApplyShellOverride();
+            Process.Start("explorer.exe");
+            if (overridden) {
+                _restoreTimer.Stop();
+                _restoreTimer.Start();
+            }
+            Log("Emergency hotkey triggered: launched explorer.exe" + (overridden ? " with a temporary per-user shell override" : ""));
+        } catch (Exception ex) {
+            Log("Emergency hotkey failed: " + ex.Message);
+        }
+    }
+
+    private static bool IsMarkerSet() {
+        using (RegistryKey marker = Registry.CurrentUser.OpenSubKey(MarkerKeyPath)) {
+            return marker != null && marker.GetValue(MarkerValueName) != null;
+        }
+    }
+
+    private static bool ApplyShellOverride() {
+        using (RegistryKey winlogon = Registry.CurrentUser.CreateSubKey(WinlogonKeyPath)) {
+            // Never replace a per-user shell that LobotomyOS did not set.
+            if (winlogon.GetValue("Shell") != null && !IsMarkerSet()) {
+                return false;
+            }
+            // Write the marker first so a crash can always be cleaned up on the next start.
+            using (RegistryKey marker = Registry.CurrentUser.CreateSubKey(MarkerKeyPath)) {
+                marker.SetValue(MarkerValueName, 1, RegistryValueKind.DWord);
+            }
+            winlogon.SetValue("Shell", "explorer.exe", RegistryValueKind.String);
+        }
+        return true;
+    }
+
+    private static void RestoreShellOverride() {
+        try {
+            if (!IsMarkerSet()) {
+                return;
+            }
+            using (RegistryKey winlogon = Registry.CurrentUser.OpenSubKey(WinlogonKeyPath, true)) {
+                if (winlogon != null && string.Equals(winlogon.GetValue("Shell") as string, "explorer.exe", StringComparison.OrdinalIgnoreCase)) {
+                    winlogon.DeleteValue("Shell", false);
+                }
+            }
+            using (RegistryKey marker = Registry.CurrentUser.OpenSubKey(MarkerKeyPath, true)) {
+                if (marker != null) {
+                    marker.DeleteValue(MarkerValueName, false);
+                }
+            }
+        } catch {
+            // Best-effort cleanup
+        }
+    }
+
+    private static void Log(string message) {
+        try {
+            File.AppendAllText(
+                @"C:\LobotomyOS\fallback.log",
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " - " + message + Environment.NewLine
+            );
+        } catch {
+            // Best-effort logging
+        }
+    }
+
     public void Dispose() {
+        _restoreTimer.Stop();
+        RestoreShellOverride();
+        _restoreTimer.Dispose();
         if (Registered && Handle != IntPtr.Zero) {
             UnregisterHotKey(Handle, HOTKEY_ID);
             Registered = false;
@@ -1353,7 +1517,9 @@ try {
     Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Trigger $TaskTrigger -Settings $TaskSettings -Principal $TaskPrincipal -Force -ErrorAction Stop | Out-Null
     Write-Log "Registered Scheduled Task '$TaskName' to start at logon (standard user token so explorer.exe launches normally even with Winlogon Shell replacement)." 'SUCCESS'
 
-    Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$FallbackScriptPath -WindowStyle Hidden -ErrorAction Stop
+    # Start through the task (not Start-Process) so the listener runs with the standard user
+    # token instead of inheriting this elevated setup session's token.
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
     Write-Log 'Started emergency fallback hotkey listener (Ctrl+Alt+Shift+E -> explorer.exe).' 'SUCCESS'
 } catch {
     Write-Log "Failed to install emergency fallback hotkey script: $($_.Exception.Message)" 'ERROR'

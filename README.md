@@ -17,7 +17,7 @@
 - **Account & Boot Configuration:** Creates an offline local administrator account (`BypassNRO`, no Microsoft Account required) with an optional password and automatic logon.
 - **Console Shell Modes & Launchers:**
   - **Playnite Fullscreen** (default), **Steam Big Picture**, **RetroArch**, **ES-DE (EmulationStation)**, **Custom Executable** (`.exe` + optional arguments), or **Standard Desktop**.
-  - Choose between **Winlogon Shell Replacement** (verifies the launcher executable exists on disk before replacing `explorer.exe`, and always writes `C:\LobotomyOS\restore-desktop.ps1`) or **Autostart only**.
+  - Choose between **Winlogon Shell Replacement** (verifies the launcher executable exists on disk before replacing `explorer.exe`, and always writes `C:\LobotomyOS\restore-desktop.cmd`) or **Autostart only**.
 - **Built-In Pure-Rust `kit.iso` Builder:** Generates a standards-compliant ISO 9660 + Joliet `kit.iso` directly from the app — no external `oscdimg`, `ImgBurn`, or `xorriso` tools required for VirtualBox VM testing.
 - **JSON Preset Save & Load:** Export and import reusable configuration profiles (passwords are stripped automatically by default for safe sharing).
 - **Safe Debloat & Gaming Tweaks:**
@@ -27,9 +27,10 @@
   - Configures the **High Performance** power plan and disables AC sleep timeouts.
   - **Living-Room Console Tweaks:** Disables the Lock Screen & wake sign-in prompt, enables Windows Game Mode & Hardware-Accelerated GPU Scheduling (HAGS), disables USB Selective Suspend (prevents wireless controller disconnects), turns off Sticky/Filter Keys popups, and prevents surprise Windows Update auto-reboots while signed in (keeping Windows Update intact).
   - Optional Windows 11 `LabConfig` TPM / RAM / SecureBoot / Storage / CPU bypasses for legacy hardware or test VMs.
-- **Automated Gaming Setup via `winget`:** Silently installs Visual C++ 2015–2022 Redistributables (`x64` & `x86`) and supported console launchers (`Playnite.Playnite`, `Valve.Steam`, or `Libretro.RetroArch`).
-- **Emergency Desktop Fallback (`Ctrl+Alt+Shift+E`):** Registers a lightweight, zero-polling Win32 `RegisterHotKey` listener as an `AtLogOn` Scheduled Task that launches `explorer.exe` on demand if the console shell crashes or desktop access is needed.
-- **Target Auto-Detection & Logging:** Auto-detects removable USB drives (both blank sticks for direct flashing and drives verified to contain `sources\install.wim`, `install.esd`, or `install.swm`), exports to a local folder, or builds `kit.iso`. First-boot actions and errors are logged to `C:\LobotomyOS\setup.log`.
+- **Automated Gaming Setup via `winget`:** Silently installs Visual C++ 2015–2022 Redistributables (`x64` & `x86`) and supported console launchers (`Playnite.Playnite`, `Valve.Steam`, or `Libretro.RetroArch`). First-boot setup waits up to 3 minutes for an internet connection and retries each package once.
+- **Works Without the USB After Install:** `console-setup.ps1` is also embedded in `autounattend.xml` and copied to `C:\LobotomyOS` during Windows Setup, so first-boot setup still runs if you unplug the USB stick at the first reboot.
+- **Emergency Desktop Fallback (`Ctrl+Alt+Shift+E`):** Registers a lightweight, zero-polling Win32 `RegisterHotKey` listener as an `AtLogOn` Scheduled Task that launches `explorer.exe` on demand if the console shell crashes or desktop access is needed. When no desktop shell is running, it briefly sets a per-user shell override so Explorer starts as the full desktop rather than a folder window.
+- **Target Auto-Detection & Logging:** Auto-detects removable USB drives (formatted or unformatted sticks for direct flashing, and drives verified to contain `sources\install.wim`, `install.esd`, or `install.swm`), exports to a local folder, or builds `kit.iso`. First-boot actions and errors are logged to `C:\LobotomyOS\setup.log`.
 
 ---
 
@@ -93,7 +94,7 @@ cargo test --verbose
 3. Set your username (password optional) and choose your console launcher (default: **Playnite Fullscreen (Recommended)**). *(Optional: expand **Advanced Options** to customize shell replacement, debloat tweaks, TPM bypasses, recovery hotkey, or presets.)*
 4. Under **Target Output**, keep **Flash Windows 11 ISO + Kit to USB (Recommended)** selected, browse to your official Windows 11 `.iso`, select your USB stick, and click **Flash Windows 11 USB & Perform Lobotomy**.
 5. Confirm the erase dialog and approve the Windows UAC prompt. LobotomyOS formats the USB as UEFI FAT32, copies Windows Setup (automatically splitting `install.wim` >4 GB via DISM for Secure Boot compatibility), and writes `autounattend.xml` + `console-setup.ps1`.
-6. Boot your console PC from the USB stick — Windows installs with zero Microsoft Account prompts and reboots straight into your console launcher.
+6. Boot your console PC from the USB stick — Windows installs with zero Microsoft Account prompts and reboots straight into your console launcher. After the usual Windows Setup disk/edition prompts, OOBE needs no input when Ethernet is connected; on Wi-Fi-only PCs, Windows shows its network page once so you can join Wi-Fi (first-boot setup needs internet to install your launcher).
 
 *(Already have a Windows 11 USB created with Media Creation Tool or Rufus? Switch Installation Method to **Add Kit to Existing Windows 11 USB** to add LobotomyOS without erasing the stick.)*
 
@@ -120,18 +121,18 @@ You can safely test your generated kit in **Oracle VirtualBox** without modifyin
 1. Select the VM and click **Settings** → **Storage**.
 2. Confirm your official **Windows 11 ISO** is attached to the primary optical drive.
 3. Click the **Add Optical Drive** icon on the SATA controller and attach your **`kit.iso`** as a **second CD/DVD drive**.
-   - Windows Setup automatically scans all attached removable/optical drives for `autounattend.xml` at root, and `FirstLogonCommands` will automatically locate `console-setup.ps1` on the `kit.iso` drive on first boot.
+   - Windows Setup automatically scans all attached removable/optical drives for `autounattend.xml` at root. On first boot, `FirstLogonCommands` runs the copy of `console-setup.ps1` that Setup extracted to `C:\LobotomyOS`, falling back to the one on the `kit.iso` drive.
 4. Ensure **Network** is enabled (NAT) so `winget` can download your launcher and Visual C++ runtimes during first boot.
 
 ### Step 4: Boot & Observe First-Boot Automation
 1. Start the VM and complete the standard Windows Setup language/edition/disk selection prompts.
 2. After Windows installs and reboots:
-   - OOBE and Microsoft Account prompts are bypassed automatically.
+   - OOBE and Microsoft Account prompts are bypassed automatically (the network page appears only if no wired connection is up).
    - Your local user account is created and logged in automatically (if Auto-Login is enabled).
    - `console-setup.ps1` runs automatically, logging all progress to `C:\LobotomyOS\setup.log`.
    - Once complete, the VM reboots into your selected console shell.
 3. Press **`Ctrl+Alt+Shift+E`** at any time to test the emergency desktop fallback (`explorer.exe`).
-4. To undo Winlogon Shell replacement inside the VM, run `C:\LobotomyOS\restore-desktop.ps1` as Administrator and reboot.
+4. To undo Winlogon Shell replacement inside the VM, double-click `C:\LobotomyOS\restore-desktop.cmd` (it requests Administrator rights) and reboot.
 
 ---
 
@@ -139,8 +140,9 @@ You can safely test your generated kit in **Oracle VirtualBox** without modifyin
 
 - **First-boot setup log:** `C:\LobotomyOS\setup.log`
 - **Emergency fallback log:** `C:\LobotomyOS\fallback.log`
-- **Restore desktop script:** `C:\LobotomyOS\restore-desktop.ps1`
-- **Manual shell apply script (created if offline or launcher not yet installed):** `C:\LobotomyOS\apply-shell.ps1`
+- **Restore desktop:** double-click `C:\LobotomyOS\restore-desktop.cmd`, then reboot. It requests Administrator rights and runs `restore-desktop.ps1` with `-ExecutionPolicy Bypass`; running the `.ps1` directly is blocked by Windows 11's default execution policy.
+- **Apply the console shell later (created if offline or launcher not yet installed):** double-click `C:\LobotomyOS\apply-shell.cmd`, then reboot.
+- **Stuck in the launcher?** Press `Ctrl+Alt+Shift+E` for the desktop, or press `Ctrl+Shift+Esc` → **Run new task** → `C:\LobotomyOS\restore-desktop.cmd`.
 
 ---
 

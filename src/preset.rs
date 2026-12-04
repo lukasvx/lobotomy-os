@@ -85,3 +85,19 @@ pub fn load_preset(path: &Path) -> Result<LobotomyConfig, PresetError> {
     let content = fs::read_to_string(path)?;
     deserialize_preset(&content)
 }
+
+/// Apply a loaded preset on top of the current configuration.
+///
+/// Presets are saved without the password by default, so a preset with an empty password
+/// keeps the password already entered instead of silently clearing it. Returns the merged
+/// configuration and whether the current password was kept.
+pub fn apply_loaded_preset(
+    current: &LobotomyConfig,
+    mut loaded: LobotomyConfig,
+) -> (LobotomyConfig, bool) {
+    let kept_password = loaded.password.is_empty() && !current.password.is_empty();
+    if kept_password {
+        loaded.password = current.password.clone();
+    }
+    (loaded, kept_password)
+}

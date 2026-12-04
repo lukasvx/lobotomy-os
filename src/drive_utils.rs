@@ -21,11 +21,24 @@ pub struct DetectedDrive {
     pub free_gb: f64,
     pub total_gb: f64,
     pub install_image: Option<String>,
+    /// Volume serial number (`None` when the volume is unformatted or unreadable).
+    pub volume_serial: Option<u32>,
+    /// `false` for an unformatted (RAW) stick whose file system Windows does not recognize.
+    pub has_filesystem: bool,
 }
 
 impl DetectedDrive {
     pub fn is_windows_installer(&self) -> bool {
         self.install_image.is_some()
+    }
+
+    /// Whether `other` still describes the same volume (used to detect a swapped USB stick).
+    pub fn same_volume_as(&self, other: &DetectedDrive) -> bool {
+        self.root == other.root
+            && self.has_filesystem == other.has_filesystem
+            && self.volume_serial == other.volume_serial
+            && self.label == other.label
+            && (self.total_gb - other.total_gb).abs() < 0.01
     }
 
     pub fn display_name(&self) -> String {
@@ -45,6 +58,12 @@ impl DetectedDrive {
 
     /// Display label used in the Direct USB Flash picker (shows size and volume label).
     pub fn flash_display_name(&self) -> String {
+        if !self.has_filesystem {
+            return format!(
+                "USB {} (unformatted, contents unknown)",
+                self.root.display()
+            );
+        }
         let label_part = if self.label.is_empty() {
             String::new()
         } else {
@@ -75,6 +94,17 @@ pub enum DriveError {
 
     #[error("I/O error writing deployment kit: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Trim whitespace and one pair of surrounding double quotes from a pasted path
+/// (Explorer's "Copy as path" wraps paths in quotes).
+pub fn clean_path_input(input: &str) -> &str {
+    let trimmed = input.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
 }
 
 /// Normalize line endings in a string to Windows CRLF (`\r\n`).
@@ -113,52 +143,72 @@ pub fn check_windows_installer_media(drive_root: &Path) -> Option<&'static str> 
     None
 }
 
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Query `(volume label, volume serial number)` for a NUL-terminated wide drive root.
+#[cfg(windows)]
+fn query_volume_info(root_wide: &[u16]) -> Option<(String, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let mut vol_name = [0u16; 261];
+    let mut fs_name = [0u16; 261];
+    let mut serial: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root_wide.as_ptr(),
+            vol_name.as_mut_ptr(),
+            vol_name.len() as u32,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = vol_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_name.len());
+    let label = String::from_utf16_lossy(&vol_name[..len])
+        .trim()
+        .to_string();
+    Some((label, serial))
+}
+
+/// Return the volume serial number of a drive root such as `E:\` (`None` if unreadable).
+#[cfg(windows)]
+pub fn volume_serial_number(root: &Path) -> Option<u32> {
+    query_volume_info(&to_wide_null(&root.to_string_lossy())).map(|(_, serial)| serial)
+}
+
+/// Non-Windows fallback: volume serial numbers are not available.
+#[cfg(not(windows))]
+pub fn volume_serial_number(_root: &Path) -> Option<u32> {
+    None
+}
+
 /// Enumerate all currently mounted removable USB drives on Windows.
 ///
 /// Safely degrades to an empty list on non-Windows hosts.
 #[cfg(windows)]
 pub fn detect_removable_drives() -> Vec<DetectedDrive> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_UNRECOGNIZED_VOLUME};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
     };
 
     const DRIVE_REMOVABLE: u32 = 2;
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
-
-    fn query_volume_label(root_wide: &[u16]) -> String {
-        let mut vol_name = [0u16; 261];
-        let mut fs_name = [0u16; 261];
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root_wide.as_ptr(),
-                vol_name.as_mut_ptr(),
-                vol_name.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            )
-        };
-        if ok == 0 {
-            return String::new();
-        }
-        let len = vol_name
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(vol_name.len());
-        String::from_utf16_lossy(&vol_name[..len])
-            .trim()
-            .to_string()
-    }
 
     let mut drives = Vec::new();
     let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX) };
@@ -188,8 +238,10 @@ pub fn detect_removable_drives() -> Vec<DetectedDrive> {
                 &mut total_free,
             )
         };
-        if space_ok == 0 {
-            // Skip empty card readers or unreadable removable media.
+        let has_filesystem = space_ok != 0;
+        // Keep unformatted (RAW) sticks so they can still be flashed; skip empty card readers
+        // and any other unreadable media as before.
+        if !has_filesystem && unsafe { GetLastError() } != ERROR_UNRECOGNIZED_VOLUME {
             continue;
         }
 
@@ -198,8 +250,15 @@ pub fn detect_removable_drives() -> Vec<DetectedDrive> {
         let total_gb = ((total_bytes as f64 / GIB) * 100.0).round() / 100.0;
 
         let root_path = PathBuf::from(&root_str);
-        let label = query_volume_label(&root_wide);
-        let install_image = check_windows_installer_media(&root_path).map(str::to_string);
+        let (label, volume_serial) = match query_volume_info(&root_wide) {
+            Some((label, serial)) => (label, Some(serial)),
+            None => (String::new(), None),
+        };
+        let install_image = if has_filesystem {
+            check_windows_installer_media(&root_path).map(str::to_string)
+        } else {
+            None
+        };
 
         drives.push(DetectedDrive {
             root: root_path,
@@ -207,6 +266,8 @@ pub fn detect_removable_drives() -> Vec<DetectedDrive> {
             free_gb,
             total_gb,
             install_image,
+            volume_serial,
+            has_filesystem,
         });
     }
 

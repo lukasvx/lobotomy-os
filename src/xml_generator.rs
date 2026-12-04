@@ -3,9 +3,12 @@
 //! Generates a standards-compliant, well-formed Windows Setup unattended answer
 //! file using `quick-xml` so all user-supplied values (such as usernames and
 //! passwords containing XML metacharacters) are escaped automatically, then
-//! self-parses the output to guarantee well-formedness.
+//! self-parses the output to guarantee well-formedness. The generated
+//! `console-setup.ps1` is embedded in a foreign-namespace `<Extensions>` element and
+//! extracted to `C:\LobotomyOS` during the specialize pass.
 
 use crate::config::{validate_config, LobotomyConfig};
+use crate::ps_generator::{generate_console_setup_ps1, PsGenError};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::io::Cursor;
@@ -15,13 +18,15 @@ pub const UNATTEND_NS: &str = "urn:schemas-microsoft-com:unattend";
 pub const WCM_NS: &str = "http://schemas.microsoft.com/WMIConfig/2002/State";
 pub const MS_PUBLIC_KEY_TOKEN: &str = "31bf3856ad364e35";
 
-/// PowerShell one-liner executed at first logon to locate `console-setup.ps1`
-/// across all ready drives (installation USB, secondary VM `kit.iso`, or local).
+/// PowerShell one-liner executed at first logon to locate `console-setup.ps1`: first the copy
+/// extracted to `C:\LobotomyOS` during the specialize pass, then all ready drives
+/// (installation USB, secondary VM `kit.iso`, or local).
 pub const FIRST_LOGON_COMMAND: &str = concat!(
     "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"",
-    "$script = [System.IO.DriveInfo]::GetDrives() ",
+    "$candidates = @('C:\\LobotomyOS\\console-setup.ps1') + @([System.IO.DriveInfo]::GetDrives() ",
     "| Where-Object { $_.IsReady } ",
-    "| ForEach-Object { Join-Path $_.RootDirectory.FullName 'console-setup.ps1' } ",
+    "| ForEach-Object { Join-Path $_.RootDirectory.FullName 'console-setup.ps1' }); ",
+    "$script = $candidates ",
     "| Where-Object { Test-Path -LiteralPath $_ } ",
     "| Select-Object -First 1; ",
     "if ($script) { ",
@@ -30,10 +35,43 @@ pub const FIRST_LOGON_COMMAND: &str = concat!(
     "-Wait -NoNewWindow ",
     "} else { ",
     "New-Item -Path 'C:\\LobotomyOS' -ItemType Directory -Force | Out-Null; ",
-    "'ERROR: console-setup.ps1 was not found on any mounted drive.' ",
+    "'ERROR: console-setup.ps1 was not found in C:\\LobotomyOS or on any mounted drive.' ",
     "| Out-File -FilePath 'C:\\LobotomyOS\\setup.log' -Encoding utf8 -Append ",
     "}\""
 );
+
+/// Namespace of the LobotomyOS `<Extensions>` payload. Windows Setup ignores elements outside
+/// the unattend namespace but keeps them in its cached copy (`C:\Windows\Panther\unattend.xml`).
+pub const LOBOTOMY_EXT_NS: &str = "urn:lobotomyos:kit";
+
+/// Specialize-pass loader that runs the `<ExtractScript>` embedded in Windows Setup's cached
+/// answer file (kept short: `RunSynchronousCommand/Path` is limited to 259 characters).
+pub const SPECIALIZE_EXTRACT_COMMAND: &str = concat!(
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"",
+    "$x = [xml]::new(); $x.Load('C:\\Windows\\Panther\\unattend.xml'); ",
+    "& ([scriptblock]::Create($x.unattend.Extensions.ExtractScript)) $x\""
+);
+
+/// Runs during the specialize pass to copy the embedded `console-setup.ps1` to `C:\LobotomyOS`,
+/// so first-logon setup still works when the installation USB was removed after the first reboot.
+pub const EXTRACT_SCRIPT: &str = r#"param([xml]$Xml, [string]$TargetDir = 'C:\LobotomyOS')
+$ErrorActionPreference = 'Stop'
+New-Item -Path $TargetDir -ItemType Directory -Force | Out-Null
+foreach ($file in $Xml.unattend.Extensions.File) {
+    $finalPath = Join-Path $TargetDir $file.GetAttribute('name')
+    $tempPath = "$finalPath.tmp"
+    # XML parsing normalizes line endings to LF; restore CRLF and write UTF-8 with BOM.
+    $text = $file.InnerText -replace "`r?`n", "`r`n"
+    [System.IO.File]::WriteAllText($tempPath, $text, (New-Object System.Text.UTF8Encoding $true))
+    if (Test-Path -LiteralPath $finalPath) {
+        Remove-Item -LiteralPath $finalPath -Force
+    }
+    Move-Item -LiteralPath $tempPath -Destination $finalPath
+}
+"#;
+
+/// Name of the embedded first-logon script inside `<Extensions>`.
+const EMBEDDED_SCRIPT_NAME: &str = "console-setup.ps1";
 
 const LABCONFIG_BYPASS_KEYS: &[(&str, &str)] = &[
     ("BypassTPMCheck", "Bypass Windows 11 TPM 2.0 requirement"),
@@ -103,7 +141,11 @@ fn write_international_settings(
     };
     let ui_lang = config.effective_ui_language();
     let region_locale = config.effective_region_locale();
-    let input_locale = config.effective_input_locale();
+    let input_locale = if winpe {
+        config.effective_winpe_input_locale()
+    } else {
+        config.effective_input_locale()
+    };
 
     w.write_event(Event::Start(start_component(comp_name)))?;
 
@@ -185,6 +227,20 @@ fn write_specialize_pass(w: &mut XmlWriter) -> Result<(), std::io::Error> {
     )?;
 
     w.write_event(Event::End(BytesEnd::new("RunSynchronousCommand")))?;
+
+    let mut extract_cmd = BytesStart::new("RunSynchronousCommand");
+    extract_cmd.push_attribute(("wcm:action", "add"));
+    w.write_event(Event::Start(extract_cmd))?;
+
+    write_text_element(w, "Order", "2")?;
+    write_text_element(
+        w,
+        "Description",
+        "Copy embedded console-setup.ps1 to C:\\LobotomyOS",
+    )?;
+    write_text_element(w, "Path", SPECIALIZE_EXTRACT_COMMAND)?;
+
+    w.write_event(Event::End(BytesEnd::new("RunSynchronousCommand")))?;
     w.write_event(Event::End(BytesEnd::new("RunSynchronous")))?;
     w.write_event(Event::End(BytesEnd::new("component")))?;
     w.write_event(Event::End(BytesEnd::new("settings")))?;
@@ -212,7 +268,9 @@ fn write_oobe_system_pass(
     write_text_element(w, "HideLocalAccountScreen", "true")?;
     write_text_element(w, "HideOEMRegistrationScreen", "true")?;
     write_text_element(w, "HideOnlineAccountScreens", "true")?;
-    write_text_element(w, "HideWirelessSetupInOOBE", "true")?;
+    // Keep the Wi-Fi page: first-logon setup needs internet for winget, and OOBE skips the
+    // page automatically when a wired connection is already up.
+    write_text_element(w, "HideWirelessSetupInOOBE", "false")?;
     write_text_element(w, "ProtectYourPC", "3")?;
     w.write_event(Event::End(BytesEnd::new("OOBE")))?;
 
@@ -272,6 +330,24 @@ fn write_oobe_system_pass(
     Ok(())
 }
 
+/// Embed `console-setup.ps1` and its extraction script in a foreign-namespace `<Extensions>` element.
+fn write_extensions(w: &mut XmlWriter, console_setup_ps1: &str) -> Result<(), std::io::Error> {
+    let mut extensions = BytesStart::new("Extensions");
+    extensions.push_attribute(("xmlns", LOBOTOMY_EXT_NS));
+    w.write_event(Event::Start(extensions))?;
+
+    write_text_element(w, "ExtractScript", EXTRACT_SCRIPT)?;
+
+    let mut file = BytesStart::new("File");
+    file.push_attribute(("name", EMBEDDED_SCRIPT_NAME));
+    w.write_event(Event::Start(file))?;
+    w.write_event(Event::Text(BytesText::new(console_setup_ps1)))?;
+    w.write_event(Event::End(BytesEnd::new("File")))?;
+
+    w.write_event(Event::End(BytesEnd::new("Extensions")))?;
+    Ok(())
+}
+
 /// Self-check generated XML by parsing every event with `quick-xml` strict tag matching.
 fn verify_well_formed_xml(xml: &str) -> Result<(), quick_xml::Error> {
     let mut reader = Reader::from_str(xml);
@@ -296,6 +372,10 @@ pub fn generate_autounattend_xml(config: &LobotomyConfig) -> Result<String, XmlG
         return Err(XmlGenError::InvalidConfig(errors));
     }
 
+    let console_setup_ps1 = generate_console_setup_ps1(config).map_err(|err| match err {
+        PsGenError::InvalidConfig(errors) => XmlGenError::InvalidConfig(errors),
+    })?;
+
     let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2);
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
     writer.get_mut().get_mut().push(b'\n');
@@ -308,6 +388,7 @@ pub fn generate_autounattend_xml(config: &LobotomyConfig) -> Result<String, XmlG
     write_windows_pe_pass(&mut writer, config)?;
     write_specialize_pass(&mut writer)?;
     write_oobe_system_pass(&mut writer, config)?;
+    write_extensions(&mut writer, &console_setup_ps1)?;
 
     writer.write_event(Event::End(BytesEnd::new("unattend")))?;
 

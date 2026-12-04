@@ -10,13 +10,16 @@ use lobotomy_os::config::{
     LobotomyConfig, WindowsLanguage,
 };
 use lobotomy_os::drive_utils::{
-    check_windows_installer_media, detect_windows_install_usbs, encode_autounattend_bytes,
-    encode_console_setup_bytes, write_deployment_kit, UTF8_BOM,
+    check_windows_installer_media, clean_path_input, detect_windows_install_usbs,
+    encode_autounattend_bytes, encode_console_setup_bytes, write_deployment_kit, DetectedDrive,
+    UTF8_BOM,
 };
 use lobotomy_os::iso_builder::{
     build_iso_image, write_kit_iso, IsoError, IsoInputFile, SECTOR_SIZE,
 };
-use lobotomy_os::preset::{deserialize_preset, load_preset, save_preset, serialize_preset};
+use lobotomy_os::preset::{
+    apply_loaded_preset, deserialize_preset, load_preset, save_preset, serialize_preset,
+};
 use lobotomy_os::ps_generator::{
     escape_ps_single_quoted, generate_console_setup_ps1, BLOATWARE_APPX_PATTERNS,
     PROTECTED_APPX_NAMES,
@@ -25,7 +28,10 @@ use lobotomy_os::usb_flasher::{
     build_usb_flash_launcher_cmd, drain_progress_log_content, drive_letter_from_root,
     generate_usb_flash_ps1, resolve_iso_path, validate_flash_request, FlashUpdate, UsbFlashRequest,
 };
-use lobotomy_os::xml_generator::{generate_autounattend_xml, UNATTEND_NS};
+use lobotomy_os::xml_generator::{
+    generate_autounattend_xml, FIRST_LOGON_COMMAND, LOBOTOMY_EXT_NS, SPECIALIZE_EXTRACT_COMMAND,
+    UNATTEND_NS,
+};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::collections::HashMap;
@@ -575,6 +581,7 @@ fn test_usb_flash_request_validation_and_ps1_ast() {
     let valid_req = UsbFlashRequest {
         iso_path: fake_iso.clone(),
         target_drive_letter: 'E',
+        expected_volume_serial: None,
         xml_content: "<unattend/>".to_string(),
         ps_content: "Write-Host 'hi'".to_string(),
     };
@@ -599,10 +606,16 @@ fn test_usb_flash_request_validation_and_ps1_ast() {
     let script = generate_usb_flash_ps1(
         &PathBuf::from(r"C:\O'Brien's ISOs\Win11_English_x64.iso"),
         'E',
+        Some(0x1234_ABCD),
         &PathBuf::from(r"C:\Temp\O'Brien\staging"),
         &PathBuf::from(r"C:\Temp\O'Brien\progress.log"),
     );
     assert!(script.contains("O''Brien''s ISOs"));
+    // The flash script re-checks the confirmed volume serial before wiping anything.
+    assert!(script.contains("$ExpectedVolumeSerial = '305441741'"));
+    assert!(script.contains("Win32_LogicalDisk"));
+    let serial_check = script.find("$ExpectedVolumeSerial)").expect("serial check");
+    assert!(serial_check < script.find("Clear-Disk").expect("Clear-Disk"));
     assert!(script.contains("BusType -ne 'USB'"));
     assert!(script.contains("IsSystem -or $disk.IsBoot"));
     assert!(script.contains("dism.exe /Split-Image"));
@@ -844,6 +857,7 @@ fn test_unicode_smart_quotes_escaped_and_parse_in_powershell() {
     let flash_ps1 = generate_usb_flash_ps1(
         &std::path::PathBuf::from("C:\\John Doe\\O\u{2019}Brien\\Win11.iso"),
         'E',
+        None,
         &std::path::PathBuf::from("C:\\John Doe\\Temp\u{2018}1\u{2019}\\staging"),
         &std::path::PathBuf::from("C:\\John Doe\\Temp\u{2018}1\u{2019}\\progress.log"),
     );
@@ -925,15 +939,38 @@ fn test_ps_setup_hardening_invariants() {
     assert!(console_ps.contains("-1978335135"));
     assert!(console_ps.contains("-Wait -PassThru -NoNewWindow -ErrorAction Stop"));
 
-    // restore-desktop.ps1 and apply-shell.ps1 check Administrator privileges and use -ErrorAction Stop.
-    assert!(console_ps.contains("Please run C:\\LobotomyOS\\restore-desktop.ps1 as Administrator."));
-    assert!(console_ps.contains("Please run C:\\LobotomyOS\\apply-shell.ps1 as Administrator."));
+    // restore-desktop.ps1 and apply-shell.ps1 check Administrator privileges and point users to
+    // the .cmd wrappers, which elevate and bypass the default Restricted execution policy.
+    assert!(console_ps.contains(
+        "Please run C:\\LobotomyOS\\restore-desktop.cmd (it requests Administrator rights)."
+    ));
+    assert!(console_ps.contains(
+        "Please run C:\\LobotomyOS\\apply-shell.cmd (it requests Administrator rights)."
+    ));
+    assert!(console_ps.contains("Write-ElevatedCmdWrapper -ScriptName 'restore-desktop.ps1'"));
+    assert!(console_ps.contains("Write-ElevatedCmdWrapper -ScriptName 'apply-shell.ps1'"));
+    assert!(!console_ps.contains("run C:\\LobotomyOS\\apply-shell.ps1"));
     assert!(console_ps.contains("Launcher executable was not found on disk. Keeping explorer.exe"));
 
     // Emergency fallback uses standard interactive user token (-RunLevel Limited) and -ErrorAction Stop.
     assert!(console_ps.contains("-RunLevel Limited"));
     assert!(!console_ps.contains("-RunLevel Highest"));
+    // The first listener instance starts through the task so it never inherits the elevated token.
+    assert!(console_ps.contains("Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop"));
+    assert!(!console_ps.contains("'-File',$FallbackScriptPath"));
     assert!(console_ps.contains("Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Trigger $TaskTrigger -Settings $TaskSettings -Principal $TaskPrincipal -Force -ErrorAction Stop"));
+
+    // winget waits (bounded) for internet and retries each package once.
+    assert!(console_ps.contains("function Test-InternetReady"));
+    assert!(console_ps.contains("$NetworkWaitSeconds = 180"));
+    assert!(console_ps.contains("$maxAttempts = 2"));
+    let wait_pos = console_ps
+        .find("$networkReady = Test-InternetReady")
+        .expect("network wait");
+    let install_pos = console_ps
+        .find("foreach ($pkg in $PackagesToInstall)")
+        .expect("install loop");
+    assert!(wait_pos < install_pos);
 
     // Console mode shutdown message vs Standard Desktop shutdown message.
     assert!(console_ps.contains("Rebooting into console mode..."));
@@ -1224,4 +1261,347 @@ fn test_usb_flash_progress_log_draining_preserves_partial_lines() {
     let (updates3, res3) = drain_progress_log_content(completed, &mut bytes_read, true);
     assert!(updates3.is_empty());
     assert_eq!(res3, Some(Ok(r"E:\".to_string())));
+}
+
+#[test]
+fn test_cjk_input_locales_use_ime_after_setup_and_keyboard_layout_in_winpe() {
+    let cases = [
+        (
+            WindowsLanguage::JaJp,
+            "0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}",
+            "0411:00000411",
+        ),
+        (
+            WindowsLanguage::KoKr,
+            "0412:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}",
+            "0412:00000412",
+        ),
+        (
+            WindowsLanguage::ZhCn,
+            "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}",
+            "0804:00000804",
+        ),
+    ];
+
+    for (lang, ime_profile, keyboard_only) in cases {
+        let cfg = LobotomyConfig {
+            windows_language: lang,
+            keyboard_layout: KeyboardLayout::MatchLanguage,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_input_locale(), ime_profile);
+        assert_eq!(cfg.effective_winpe_input_locale(), keyboard_only);
+
+        // windowsPE is written before oobeSystem, so the keyboard-only value must come first.
+        let xml_text = generate_autounattend_xml(&cfg).expect("generate XML");
+        let winpe_pos = xml_text
+            .find(&format!("<InputLocale>{keyboard_only}</InputLocale>"))
+            .expect("WinPE keyboard-only InputLocale");
+        let oobe_pos = xml_text
+            .find(&format!("<InputLocale>{ime_profile}</InputLocale>"))
+            .expect("oobeSystem IME InputLocale");
+        assert!(winpe_pos < oobe_pos);
+    }
+
+    // Explicit Japanese/Korean keyboard choices also get the IME after setup.
+    assert_eq!(
+        KeyboardLayout::Japanese.input_locale(WindowsLanguage::EnUs),
+        cases[0].1
+    );
+    assert_eq!(
+        KeyboardLayout::Korean.winpe_input_locale(WindowsLanguage::EnUs),
+        "0412:00000412"
+    );
+    // Non-CJK layouts are identical in both passes.
+    assert_eq!(
+        KeyboardLayout::GermanQwertz.input_locale(WindowsLanguage::EnUs),
+        KeyboardLayout::GermanQwertz.winpe_input_locale(WindowsLanguage::EnUs)
+    );
+}
+
+#[test]
+fn test_clean_path_input_strips_copy_as_path_quotes() {
+    assert_eq!(
+        clean_path_input(r#""C:\ISOs\Win11.iso""#),
+        r"C:\ISOs\Win11.iso"
+    );
+    assert_eq!(
+        clean_path_input(r#"  "D:\My Kits\kit.iso"  "#),
+        r"D:\My Kits\kit.iso"
+    );
+    assert_eq!(clean_path_input(r"  C:\plain\path  "), r"C:\plain\path");
+    // Unbalanced quotes are left alone so validation can report them.
+    assert_eq!(clean_path_input(r#""C:\half"#), r#""C:\half"#);
+    assert_eq!(clean_path_input("\""), "\"");
+    assert_eq!(clean_path_input(""), "");
+}
+
+#[test]
+fn test_apply_loaded_preset_keeps_entered_password() {
+    let current = LobotomyConfig {
+        password: "typed-secret".to_string(),
+        ..Default::default()
+    };
+    let loaded = LobotomyConfig {
+        username: "Living Room".to_string(),
+        password: String::new(),
+        ..Default::default()
+    };
+    let (merged, kept) = apply_loaded_preset(&current, loaded);
+    assert!(kept);
+    assert_eq!(merged.username, "Living Room");
+    assert_eq!(merged.password, "typed-secret");
+
+    // A preset that explicitly includes a password wins.
+    let with_pw = LobotomyConfig {
+        password: "from-preset".to_string(),
+        ..Default::default()
+    };
+    let (merged, kept) = apply_loaded_preset(&current, with_pw);
+    assert!(!kept);
+    assert_eq!(merged.password, "from-preset");
+
+    // Nothing to keep when no password was entered.
+    let (merged, kept) = apply_loaded_preset(&LobotomyConfig::default(), LobotomyConfig::default());
+    assert!(!kept);
+    assert!(merged.password.is_empty());
+}
+
+#[test]
+fn test_detected_drive_same_volume_detects_swapped_stick() {
+    let original = DetectedDrive {
+        root: std::path::PathBuf::from(r"E:\"),
+        label: "SANDISK".to_string(),
+        free_gb: 28.5,
+        total_gb: 28.64,
+        install_image: None,
+        volume_serial: Some(0xB621_A142),
+        has_filesystem: true,
+    };
+    let mut refreshed = original.clone();
+    refreshed.free_gb = 12.0; // Free space changing does not mean a different stick.
+    assert!(original.same_volume_as(&refreshed));
+
+    let mut swapped = original.clone();
+    swapped.volume_serial = Some(0x0000_1234);
+    assert!(!original.same_volume_as(&swapped));
+
+    let mut other_letter = original.clone();
+    other_letter.root = std::path::PathBuf::from(r"F:\");
+    assert!(!original.same_volume_as(&other_letter));
+
+    let raw = DetectedDrive {
+        label: String::new(),
+        total_gb: 0.0,
+        free_gb: 0.0,
+        volume_serial: None,
+        has_filesystem: false,
+        ..original.clone()
+    };
+    assert!(!original.same_volume_as(&raw));
+    assert!(raw
+        .flash_display_name()
+        .contains("unformatted, contents unknown"));
+    assert!(original.flash_display_name().contains("28.6 GB"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_volume_serial_matches_wmi_format_used_by_flash_script() {
+    use lobotomy_os::drive_utils::volume_serial_number;
+    use std::process::Command;
+
+    let serial = volume_serial_number(std::path::Path::new(r"C:\")).expect("C: volume serial");
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Convert]::ToUInt32((Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\").VolumeSerialNumber, 16)",
+        ])
+        .output()
+        .expect("query WMI volume serial");
+    let wmi_serial: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("parse WMI serial");
+    assert_eq!(serial, wmi_serial);
+}
+
+#[test]
+fn test_xml_embeds_console_setup_for_offline_first_logon() {
+    let cfg = LobotomyConfig {
+        username: "O'Brien$1`x".to_string(),
+        ..Default::default()
+    };
+    let xml_text = generate_autounattend_xml(&cfg).expect("generate XML");
+    let ps_text = generate_console_setup_ps1(&cfg).expect("generate PS1");
+    let (passes, values) = extract_xml_elements(&xml_text);
+    assert_eq!(passes, vec!["windowsPE", "specialize", "oobeSystem"]);
+
+    // Wi-Fi page stays available so first-logon setup can reach winget.
+    assert!(xml_text.contains("<HideWirelessSetupInOOBE>false</HideWirelessSetupInOOBE>"));
+
+    // The embedded script round-trips exactly through XML escaping.
+    assert!(xml_text.contains(LOBOTOMY_EXT_NS));
+    assert_eq!(
+        values.get("unattend/Extensions/File").map(String::as_str),
+        Some(ps_text.as_str())
+    );
+    let extract_script = values
+        .get("unattend/Extensions/ExtractScript")
+        .expect("ExtractScript");
+    assert_powershell_syntax_valid(extract_script);
+
+    // Specialize runs the extractor; documented Path / CommandLine length limits hold.
+    let specialize_paths = values
+        .get("unattend/settings/component/RunSynchronous/RunSynchronousCommand/Path")
+        .expect("RunSynchronous paths");
+    assert!(specialize_paths.contains(SPECIALIZE_EXTRACT_COMMAND));
+    assert!(SPECIALIZE_EXTRACT_COMMAND.chars().count() <= 259);
+    assert!(FIRST_LOGON_COMMAND.chars().count() <= 1024);
+    let loader = SPECIALIZE_EXTRACT_COMMAND
+        .split_once("-Command \"")
+        .expect("loader payload")
+        .1
+        .trim_end_matches('"');
+    assert_powershell_syntax_valid(loader);
+
+    // First logon prefers the extracted local copy, then searches drives.
+    let local = FIRST_LOGON_COMMAND
+        .find(r"'C:\LobotomyOS\console-setup.ps1'")
+        .expect("local copy candidate");
+    assert!(
+        local
+            < FIRST_LOGON_COMMAND
+                .find("GetDrives()")
+                .expect("drive search")
+    );
+
+    // On Windows, run the embedded extractor against the generated answer file and verify
+    // it reproduces console-setup.ps1 byte-for-byte (UTF-8 BOM + CRLF) without temp leftovers.
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+
+        let dir = tempdir().expect("tempdir");
+        let xml_path = dir.path().join("unattend.xml");
+        let target = dir.path().join("Lobotomy O'Target");
+        fs::write(&xml_path, encode_autounattend_bytes(&xml_text)).expect("write XML");
+
+        let run = format!(
+            "$ErrorActionPreference = 'Stop'; $x = [xml]::new(); $x.Load('{}'); \
+             & ([scriptblock]::Create($x.unattend.Extensions.ExtractScript)) $x '{}'",
+            escape_ps_single_quoted(&xml_path.to_string_lossy()),
+            escape_ps_single_quoted(&target.to_string_lossy())
+        );
+        for _ in 0..2 {
+            // The second run checks that a retried specialize pass overwrites cleanly.
+            let output = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &run])
+                .output()
+                .expect("run extractor");
+            assert!(
+                output.status.success(),
+                "extractor failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let extracted = fs::read(target.join("console-setup.ps1")).expect("extracted script");
+        assert_eq!(extracted, encode_console_setup_bytes(&ps_text));
+        let leftovers: Vec<String> = fs::read_dir(&target)
+            .expect("list target")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["console-setup.ps1".to_string()]);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_runtime_helper_scripts_and_elevating_cmd_wrappers() {
+    use std::process::Command;
+
+    let cfg = LobotomyConfig {
+        launcher: ConsoleLauncher::Custom,
+        custom_launcher_path: r"C:\Games\O'Neil Front End\app.exe".to_string(),
+        custom_launcher_args: "--mode 'tv'".to_string(),
+        shell_replacement: true,
+        ..Default::default()
+    };
+    let script = generate_console_setup_ps1(&cfg).expect("generate PS1");
+    let block_start = script
+        .find("# Each helper .ps1 gets a matching .cmd wrapper")
+        .expect("helper block start");
+    let block = script[block_start..]
+        .split_once(
+            "# ---------------------------------------------------------------------------\n# Phase: Install Emergency Fallback",
+        )
+        .expect("helper block end")
+        .0;
+
+    let dir = tempdir().expect("tempdir");
+    let block_path = dir.path().join("helper-block.ps1");
+    let mut bytes = Vec::from(UTF8_BOM);
+    bytes.extend_from_slice(block.as_bytes());
+    fs::write(&block_path, bytes).expect("write block");
+
+    // Run the shell block with the launcher "not found" and registry writes stubbed out, so it
+    // only produces the helper files inside the temp directory.
+    let harness = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $LobotomyDir = '{dir}'; \
+         function Write-Log {{ param($Message, $Level = 'INFO') }}; \
+         function Set-RegistryValueSafe {{ throw 'registry must not be touched in this test' }}; \
+         $LauncherCandidates = @('C:\\Games\\O''Neil Front End\\app.exe'); \
+         $LauncherArgs = ' --mode ''tv'''; \
+         $LauncherFound = $false; \
+         $LauncherExe = $LauncherCandidates[0]; \
+         . '{block}'",
+        dir = escape_ps_single_quoted(&dir.path().to_string_lossy()),
+        block = escape_ps_single_quoted(&block_path.to_string_lossy()),
+    );
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &harness,
+        ])
+        .output()
+        .expect("run helper block");
+    assert!(
+        output.status.success(),
+        "helper block failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for name in ["restore-desktop.ps1", "apply-shell.ps1"] {
+        let text = fs::read_to_string(dir.path().join(name)).expect("helper script");
+        assert_powershell_syntax_valid(text.trim_start_matches('\u{feff}'));
+    }
+    let apply = fs::read_to_string(dir.path().join("apply-shell.ps1")).expect("apply-shell");
+    assert!(apply.contains(r"'C:\Games\O''Neil Front End\app.exe'"));
+    assert!(apply.contains("$LauncherArgs = ' --mode ''tv'''"));
+
+    for (cmd_name, ps_name) in [
+        ("restore-desktop.cmd", "restore-desktop.ps1"),
+        ("apply-shell.cmd", "apply-shell.ps1"),
+    ] {
+        let bytes = fs::read(dir.path().join(cmd_name)).expect("cmd wrapper");
+        assert!(bytes.is_ascii(), "{cmd_name} must be ASCII");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(text.starts_with("@echo off\r\n"));
+        assert!(text.contains("fltmc >nul 2>&1\r\nif not errorlevel 1 goto run\r\n"));
+        assert!(text.contains("if /i \"%~1\"==\"--elevated\" goto denied"));
+        assert!(text.contains("-ArgumentList '--elevated' -Verb RunAs"));
+        assert!(text.contains(&format!(
+            ":run\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0{ps_name}\""
+        )));
+        // goto-based on purpose: a parenthesized block breaks on a stray ')' and loses exit codes.
+        assert!(!text.lines().any(|l| l.trim_end().ends_with('(')));
+        // Never execute these wrappers here: on an elevated host they would change the real shell.
+    }
 }

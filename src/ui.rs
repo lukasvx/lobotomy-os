@@ -16,10 +16,11 @@ use lobotomy_os::config::{
     validate_config, ConsoleLauncher, KeyboardLayout, LobotomyConfig, WindowsLanguage,
 };
 use lobotomy_os::drive_utils::{
-    check_windows_installer_media, detect_removable_drives, write_deployment_kit, DetectedDrive,
+    check_windows_installer_media, clean_path_input, detect_removable_drives, write_deployment_kit,
+    DetectedDrive,
 };
 use lobotomy_os::iso_builder::write_kit_iso;
-use lobotomy_os::preset::{load_preset, save_preset};
+use lobotomy_os::preset::{apply_loaded_preset, load_preset, save_preset};
 use lobotomy_os::ps_generator::generate_console_setup_ps1;
 use lobotomy_os::usb_flasher::{
     drive_letter_from_root, start_usb_flash_job, validate_flash_request, FlashUpdate,
@@ -132,6 +133,7 @@ struct StatusBanner {
 }
 
 struct PendingFlashConfirmation {
+    expected_drive: DetectedDrive,
     drive_display: String,
     iso_display: String,
     request: UsbFlashRequest,
@@ -289,6 +291,28 @@ impl LobotomyApp {
         }
     }
 
+    /// Re-scan removable drives and confirm `expected` is still the same volume, so a USB stick
+    /// swapped after the last refresh is never erased based on stale details.
+    fn verify_flash_target_unchanged(&mut self, expected: &DetectedDrive) -> bool {
+        let unchanged = detect_removable_drives()
+            .iter()
+            .any(|d| d.same_volume_as(expected));
+        if !unchanged {
+            let msg = format!(
+                "The USB drive at {} changed or was removed since the drive list was refreshed. Check the selected drive and try again.",
+                expected.root.display()
+            );
+            self.log(LogLevel::Error, msg.clone());
+            self.banner = Some(StatusBanner {
+                is_error: true,
+                title: "USB Drive Changed".to_string(),
+                detail: msg,
+            });
+            self.refresh_drives(false);
+        }
+        unchanged
+    }
+
     fn poll_active_flash(&mut self) {
         let mut finished_outcome: Option<(Result<String, String>, String, String, bool)> = None;
         let mut new_logs: Vec<(LogLevel, String)> = Vec::new();
@@ -371,8 +395,15 @@ impl LobotomyApp {
         {
             match load_preset(&path) {
                 Ok(loaded) => {
-                    let errors = validate_config(&loaded);
-                    self.config = loaded;
+                    let (merged, kept_password) = apply_loaded_preset(&self.config, loaded);
+                    let errors = validate_config(&merged);
+                    self.config = merged;
+                    if kept_password {
+                        self.log(
+                            LogLevel::Info,
+                            "Preset has no saved password; kept the password you already entered.",
+                        );
+                    }
                     if errors.is_empty() {
                         self.log(
                             LogLevel::Success,
@@ -535,10 +566,15 @@ impl LobotomyApp {
                     return;
                 };
 
-                let iso_path = PathBuf::from(self.windows_iso_path.trim());
+                if !self.verify_flash_target_unchanged(&drive) {
+                    return;
+                }
+
+                let iso_path = PathBuf::from(clean_path_input(&self.windows_iso_path));
                 let req = UsbFlashRequest {
                     iso_path: iso_path.clone(),
                     target_drive_letter: letter,
+                    expected_volume_serial: drive.volume_serial,
                     xml_content,
                     ps_content,
                 };
@@ -561,6 +597,7 @@ impl LobotomyApp {
                 // Show explicit confirmation modal before erasing the USB stick.
                 self.pending_flash_confirm = Some(PendingFlashConfirmation {
                     drive_display: drive.flash_display_name(),
+                    expected_drive: drive,
                     iso_display,
                     request: req,
                     username: self.config.username.clone(),
@@ -612,7 +649,7 @@ impl LobotomyApp {
                 self.write_folder_kit(drive.root, &xml_content, &ps_content, &shell_summary);
             }
             OutputMode::LocalFolder => {
-                let trimmed = self.local_folder.trim();
+                let trimmed = clean_path_input(&self.local_folder);
                 if trimmed.is_empty() {
                     let msg = "Please choose a valid local export folder.";
                     self.log(LogLevel::Error, msg);
@@ -631,7 +668,7 @@ impl LobotomyApp {
                 );
             }
             OutputMode::VirtualBoxKitIso => {
-                let trimmed = self.iso_output_path.trim();
+                let trimmed = clean_path_input(&self.iso_output_path);
                 if trimmed.is_empty() {
                     let msg = "Please choose a destination path for kit.iso.";
                     self.log(LogLevel::Error, msg);
@@ -704,6 +741,11 @@ impl LobotomyApp {
     }
 
     fn start_confirmed_flash(&mut self, ctx: &egui::Context, pending: PendingFlashConfirmation) {
+        // The stick could have been swapped while the confirmation dialog was open.
+        if !self.verify_flash_target_unchanged(&pending.expected_drive) {
+            return;
+        }
+
         self.log(
             LogLevel::Info,
             format!(
@@ -959,12 +1001,21 @@ impl LobotomyApp {
                     "Absolute Windows path to your custom launcher executable (supports %LOCALAPPDATA%, %ProgramFiles%, etc.).",
                 );
                 ui.add_space(2.0);
-                ui.add(
+                let path_edit = ui.add(
                     TextEdit::singleline(&mut self.config.custom_launcher_path)
                         .desired_width(f32::INFINITY)
                         .hint_text(r"e.g. C:\LaunchBox\BigBox.exe")
                         .margin(Margin::symmetric(8, 6)),
                 );
+                // Strip the quotes Explorer's "Copy as path" adds once a fully quoted path is pasted.
+                let path = &self.config.custom_launcher_path;
+                if path_edit.changed()
+                    && path.len() > 1
+                    && path.starts_with('"')
+                    && path.ends_with('"')
+                {
+                    self.config.custom_launcher_path = clean_path_input(path).to_string();
+                }
 
                 ui.add_space(6.0);
                 label_with_info(
@@ -1363,7 +1414,7 @@ impl LobotomyApp {
                             &mut cols[0],
                             shell_checked,
                             "Replace explorer.exe Shell in Winlogon (Recommended)",
-                            "Boots straight into your game launcher instead of loading the Windows taskbar/desktop. Verifies the launcher exists first and always writes C:\\LobotomyOS\\restore-desktop.ps1.",
+                            "Boots straight into your game launcher instead of loading the Windows taskbar/desktop. Verifies the launcher exists first and always writes C:\\LobotomyOS\\restore-desktop.cmd to undo it.",
                             !is_desktop,
                         );
 

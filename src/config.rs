@@ -130,7 +130,19 @@ impl WindowsLanguage {
         }
     }
 
+    /// Default input profile for the installed Windows system (includes the CJK IMEs).
     pub const fn default_input_locale(self) -> &'static str {
+        match self {
+            WindowsLanguage::JaJp => JA_JP_IME_PROFILE,
+            WindowsLanguage::KoKr => KO_KR_IME_PROFILE,
+            WindowsLanguage::ZhCn => ZH_CN_IME_PROFILE,
+            _ => self.winpe_input_locale(),
+        }
+    }
+
+    /// Keyboard-layout-only input locale for Windows Setup (WinPE), which is not
+    /// documented to accept IME input profiles.
+    pub const fn winpe_input_locale(self) -> &'static str {
         match self {
             WindowsLanguage::EnUs => "0409:00000409",
             WindowsLanguage::DeDe => "0407:00000407",
@@ -148,6 +160,15 @@ impl WindowsLanguage {
         }
     }
 }
+
+/// Microsoft's default CJK input profiles (language:{CLSID}{Profile GUID}), from
+/// "Default input profiles (input locales) in Windows" on learn.microsoft.com.
+pub const JA_JP_IME_PROFILE: &str =
+    "0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}";
+pub const KO_KR_IME_PROFILE: &str =
+    "0412:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}";
+pub const ZH_CN_IME_PROFILE: &str =
+    "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}";
 
 /// Supported region & keyboard layouts (can differ from the Windows ISO display language).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -210,9 +231,20 @@ impl KeyboardLayout {
         }
     }
 
+    /// Input profile for the installed Windows system (includes the CJK IMEs).
     pub const fn input_locale(self, fallback_lang: WindowsLanguage) -> &'static str {
         match self {
             KeyboardLayout::MatchLanguage => fallback_lang.default_input_locale(),
+            KeyboardLayout::Japanese => JA_JP_IME_PROFILE,
+            KeyboardLayout::Korean => KO_KR_IME_PROFILE,
+            _ => self.winpe_input_locale(fallback_lang),
+        }
+    }
+
+    /// Keyboard-layout-only input locale for Windows Setup (WinPE).
+    pub const fn winpe_input_locale(self, fallback_lang: WindowsLanguage) -> &'static str {
+        match self {
+            KeyboardLayout::MatchLanguage => fallback_lang.winpe_input_locale(),
             KeyboardLayout::UsQwerty => "0409:00000409",
             KeyboardLayout::GermanQwertz => "0407:00000407",
             KeyboardLayout::SwissGerman => "0807:00000807",
@@ -367,9 +399,15 @@ impl LobotomyConfig {
         self.keyboard_layout.region_locale(self.windows_language)
     }
 
-    /// Resolved Windows `InputLocale` (LCID:KLID) for keyboard layout.
+    /// Resolved Windows `InputLocale` for the installed system (LCID:KLID, or an IME profile for CJK).
     pub fn effective_input_locale(&self) -> &'static str {
         self.keyboard_layout.input_locale(self.windows_language)
+    }
+
+    /// Resolved keyboard-layout-only `InputLocale` (LCID:KLID) for Windows Setup (WinPE).
+    pub fn effective_winpe_input_locale(&self) -> &'static str {
+        self.keyboard_layout
+            .winpe_input_locale(self.windows_language)
     }
 }
 

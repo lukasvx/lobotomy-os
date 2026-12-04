@@ -25,6 +25,9 @@ use thiserror::Error;
 pub struct UsbFlashRequest {
     pub iso_path: PathBuf,
     pub target_drive_letter: char,
+    /// Volume serial of the stick the user confirmed; the flash script aborts if the drive
+    /// letter now belongs to a different volume (`None` for unformatted sticks).
+    pub expected_volume_serial: Option<u32>,
     pub xml_content: String,
     pub ps_content: String,
 }
@@ -50,6 +53,11 @@ pub enum UsbFlashError {
 
     #[error("ISO path must not contain control characters.")]
     InvalidIsoPathChars,
+
+    #[error(
+        "The selected ISO is on a mapped network drive, which the Administrator (UAC) flasher cannot access. Copy the ISO to a local drive first: {0}"
+    )]
+    NetworkDriveIso(PathBuf),
 
     #[error("Invalid target USB drive letter '{0}'.")]
     InvalidDriveLetter(char),
@@ -121,6 +129,32 @@ pub fn drive_letter_from_root(root: &Path) -> Option<char> {
     }
 }
 
+/// Whether `path` is on a mapped network drive letter. Mapped drives belong to the
+/// non-elevated logon session, so the UAC-elevated flasher cannot see them.
+#[cfg(windows)]
+fn is_on_mapped_network_drive(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_REMOTE: u32 = 4;
+
+    let Ok(abs) = std::path::absolute(path) else {
+        return false;
+    };
+    let Some(letter) = drive_letter_from_root(&abs) else {
+        return false;
+    };
+    let root: Vec<u16> = format!("{letter}:\\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_on_mapped_network_drive(_path: &Path) -> bool {
+    false
+}
+
 /// Validate a USB flash request before launching the elevated worker.
 pub fn validate_flash_request(req: &UsbFlashRequest) -> Result<(), UsbFlashError> {
     let iso_str = req.iso_path.to_string_lossy();
@@ -141,6 +175,9 @@ pub fn validate_flash_request(req: &UsbFlashRequest) -> Result<(), UsbFlashError
     if !ext_ok {
         return Err(UsbFlashError::NotAnIsoFile(req.iso_path.clone()));
     }
+    if is_on_mapped_network_drive(&req.iso_path) {
+        return Err(UsbFlashError::NetworkDriveIso(req.iso_path.clone()));
+    }
 
     let letter = req.target_drive_letter.to_ascii_uppercase();
     if !letter.is_ascii_uppercase() {
@@ -157,7 +194,8 @@ pub fn validate_flash_request(req: &UsbFlashRequest) -> Result<(), UsbFlashError
 ///
 /// The script:
 /// 1. Mounts and validates the user's official Windows 11 ISO before touching the USB.
-/// 2. Verifies the target drive is a non-system, non-boot removable USB disk (>= 7.5 GB).
+/// 2. Verifies the target drive is a non-system, non-boot removable USB disk (>= 7.5 GB) and,
+///    when `expected_volume_serial` is known, that it is still the volume the user confirmed.
 /// 3. Wipes, initializes (MBR active), and formats a FAT32 partition (<= 32 GB for FAT32 compatibility).
 /// 4. Copies all Windows 11 setup files, automatically using `dism.exe /Split-Image` if `install.wim` > 4 GB.
 /// 5. Writes `autounattend.xml` and `console-setup.ps1` to the USB root.
@@ -165,11 +203,15 @@ pub fn validate_flash_request(req: &UsbFlashRequest) -> Result<(), UsbFlashError
 pub fn generate_usb_flash_ps1(
     iso_path: &Path,
     target_drive_letter: char,
+    expected_volume_serial: Option<u32>,
     staging_dir: &Path,
     progress_log_path: &Path,
 ) -> String {
     let safe_iso = escape_ps_single_quoted(&iso_path.to_string_lossy());
     let safe_letter = target_drive_letter.to_ascii_uppercase();
+    let expected_serial = expected_volume_serial
+        .map(|serial| serial.to_string())
+        .unwrap_or_default();
     let safe_staging = escape_ps_single_quoted(&staging_dir.to_string_lossy());
     let safe_log = escape_ps_single_quoted(&progress_log_path.to_string_lossy());
 
@@ -189,6 +231,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $IsoPath = '{safe_iso}'
 $TargetLetter = '{safe_letter}'
+$ExpectedVolumeSerial = '{expected_serial}'
 $StagingDir = '{safe_staging}'
 $ProgressLog = '{safe_log}'
 
@@ -273,6 +316,18 @@ try {{
     $driveInfo = New-Object System.IO.DriveInfo("$TargetLetter`:\")
     if ($driveInfo.DriveType -ne [System.IO.DriveType]::Removable) {{
         throw "Drive $TargetLetter`: is not a removable USB drive (DriveType=$($driveInfo.DriveType)). Aborting for safety."
+    }}
+
+    # Make sure the drive letter still belongs to the USB stick confirmed in the GUI.
+    if ($ExpectedVolumeSerial) {{
+        $logicalDisk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$TargetLetter`:'" -ErrorAction Stop
+        $actualSerial = $null
+        if ($logicalDisk -and $logicalDisk.VolumeSerialNumber) {{
+            $actualSerial = [Convert]::ToUInt32($logicalDisk.VolumeSerialNumber, 16)
+        }}
+        if ($actualSerial -ne [uint32]$ExpectedVolumeSerial) {{
+            throw "Drive $TargetLetter`: is no longer the USB stick selected in LobotomyOS (volume serial changed). Aborting for safety; click Refresh and try again."
+        }}
     }}
 
     $partition = Get-Partition -DriveLetter $TargetLetter -ErrorAction Stop
@@ -486,6 +541,7 @@ pub fn start_usb_flash_job(
         let flash_script = generate_usb_flash_ps1(
             &resolved_iso_path,
             req.target_drive_letter,
+            req.expected_volume_serial,
             &staging_dir,
             &progress_log_path,
         );
